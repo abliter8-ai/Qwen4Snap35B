@@ -31736,6 +31736,10 @@ static int      g_zc = -1;                         // IP549_ZC
 static size_t   g_zc_region = (size_t) 57 << 20;   // IP549_ZC_MB: one region for a group of products
 static int      g_async = -1;                      // IP-549 step 20: IP549_ASYNC=1
 static int      g_async_early = 10;                // IP549_ASYNC_EARLY: nodes before the first reader (fusions reach 9 ahead)
+static int      g_async_winstop = 0;               // IP-549 step 21: IP549_ASYNC_WINSTOP=1
+static inline int ip549_prod_op(const struct ggml_tensor * t) {
+    return t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_MUL_MAT_ID || t->op == GGML_OP_MOE_FUSED_UP_GATE || t->op == GGML_OP_FUSED_UP_GATE;
+}
 static uint64_t g_async_groups = 0, g_async_fail = 0;
 static double   g_async_wait_ms = 0;               // time thread 0 waited for replies at the readers
 static int      g_zc_regions = 3;                  // IP549_ZC_REGIONS: regions that the groups of a coprocessor use in turn
@@ -32121,6 +32125,8 @@ static void ip549_zc_plan(struct ip540_plan * plan, const struct ggml_cgraph * c
     // 1. a region for each group; the groups of a coprocessor use the two regions in turn
     int turn[IP549_MAX_SESS] = { 0, 0, 0, 0 };
     int last_g[IP549_MAX_SESS] = { -1, -1, -1, -1 }, last2_g[IP549_MAX_SESS] = { -1, -1, -1, -1 };
+    int hist[IP549_MAX_SESS][8];   // IP-549 step 21: the last groups of each coprocessor, newest first
+    for (int c = 0; c < IP549_MAX_SESS; c++) for (int q = 0; q < 8; q++) hist[c][q] = -1;
     const int R = g_zc_regions;
     uint64_t * off = malloc(sizeof(uint64_t) * (size_t) G * (IP540_MAX_GROUP + 1));
     int * next_i0 = malloc(sizeof(int) * (size_t) G), * prev_i0 = malloc(sizeof(int) * (size_t) G);
@@ -32144,8 +32150,10 @@ static void ip549_zc_plan(struct ip540_plan * plan, const struct ggml_cgraph * c
         // group R places later uses it, and that group's input is written after the group before it (R - 1 places later)
         prev_i0[gi] = last_g[c] >= 0 ? plan->groups[last_g[c]].i0 : -1;
         next_i0[gi] = N;
-        const int back = R == 2 ? last_g[c] : last2_g[c];
+        const int back = R == 2 ? last_g[c] : R == 3 ? last2_g[c] : hist[c][R - 2];
         if (back >= 0) next_i0[back] = g->i0;
+        for (int q = 7; q > 0; q--) hist[c][q] = hist[c][q - 1];
+        hist[c][0] = gi;
         last2_g[c] = last_g[c];
         last_g[c] = gi;
     }
@@ -32341,6 +32349,7 @@ static void ip549_async_plan(struct ip540_plan * plan, const struct ggml_cgraph 
     if (g_async < 0) {
         const char * e = getenv("IP549_ASYNC"); g_async = e && e[0] == '1';
         e = getenv("IP549_ASYNC_EARLY"); if (e) g_async_early = atoi(e);
+        e = getenv("IP549_ASYNC_WINSTOP"); if (e) g_async_winstop = atoi(e);
     }
     if (!g_async || !plan || !plan->mt) return;
     if (!plan->zc_ok) {
@@ -32534,7 +32543,7 @@ static struct ip540_plan * ip540_make_plan(const struct ggml_cgraph * cgraph, si
             g_zc = e ? atoi(e) : 3;
             if (g_zc < 0 || g_zc > 3) g_zc = 3;
             e = getenv("IP549_ZC_REGIONS");
-            if (e && atoi(e) >= 2 && atoi(e) <= 3) g_zc_regions = atoi(e);
+            if (e && atoi(e) >= 2 && atoi(e) <= 6) g_zc_regions = atoi(e);   // IP-549 step 21: up to 6
             if (g_zc_regions == 2) g_zc_region = (size_t) 64 << 20;
             e = getenv("IP549_ZC_MB");
             if (e && atoi(e) > 0) g_zc_region = (size_t) atoi(e) << 20;
@@ -32935,7 +32944,9 @@ static void ip540_hot_send(void) {
     m.off[0] = g_hot_job.off_x; m.off[1] = g_hot_job.off_y; m.v = g_hot_job.off_ix;
     g_hot_job.t0 = t0;
     ssize_t r;
-    ip549_async_drain_all();
+    static int nodrain = -1;
+    if (nodrain < 0) { const char * e = getenv("IP549_HOT_NODRAIN"); nodrain = e && e[0] == '1'; }
+    if (!nodrain) ip549_async_drain_all();
     do { r = send(g_hot_job.fd, &m, sizeof(m), MSG_NOSIGNAL); } while (r < 0 && errno == EINTR);
     g_hot_gather_ms += (ggml_time_us() - t0) / 1e3;
     if (r == (ssize_t) sizeof(m)) g_hot_job.state = 2;
@@ -32951,6 +32962,7 @@ static void ip540_hot_finish(const struct ggml_compute_params * params, struct g
     if (g_hot_job.state == 2) {
         const int64_t tw = ggml_time_us();
         ssize_t r;
+        ip549_async_drain(g_hot_job.L->sess[g_hot_job.a.kind], -1);
         do { r = recv(g_hot_job.fd, &m, sizeof(m), 0); } while (r < 0 && errno == EINTR);
         g_hot_wait_ms += (ggml_time_us() - tw) / 1e3;
         ok = r == (ssize_t) sizeof(m) && m.status >= 0;
@@ -33022,6 +33034,7 @@ static void ip549_hot_finish_mt(const struct ggml_compute_params * params, struc
             struct ip540_msg m;
             const int64_t tw = ggml_time_us();
             ssize_t r;
+            ip549_async_drain(g_hot_job.L->sess[g_hot_job.a.kind], -1);
             do { r = recv(g_hot_job.fd, &m, sizeof(m), 0); } while (r < 0 && errno == EINTR);
             g_hot_wait_ms += (ggml_time_us() - tw) / 1e3;
             g_hot_job.ok = r == (ssize_t) sizeof(m) && m.status >= 0;
@@ -33131,6 +33144,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             struct ip540_plan * wp = state->shared->npu_plan;
             int wl[32], nw = 0;
             for (int r = node_n; r < cgraph->n_nodes && r <= node_n + 9 && nw < 32; r++) {
+                // IP-549 step 21: no fused run continues past the end of a run of products; a reader after one is
+                // waited for at its own run (IP549_ASYNC_WINSTOP=1)
+                if (r > node_n && g_async_winstop && ip549_prod_op(cgraph->nodes[r - 1]) && !ip549_prod_op(cgraph->nodes[r])) break;
                 for (int gi = wp->wait_head[r]; gi >= 0 && nw < 32; gi = wp->wait_next[gi]) {
                     uint8_t * f = &wp->waited[(size_t) state->ith * wp->n_groups + gi];
                     if (!*f && wp->groups[gi].i0 < node_n) { *f = 1; wl[nw++] = gi; }

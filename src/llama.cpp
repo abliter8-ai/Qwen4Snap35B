@@ -713,6 +713,10 @@ static void why_not_reuse_previous(const llama_batch & u_batch, const llama_cont
 
 bool llama_context::can_reuse_graph(const llama_batch & u_batch, uint64_t seq_fingerprint, uint64_t model_state_hash) {
     if (!cparams.graph_reuse) return false;
+    {   // IP-549 step 21: a block built in two halves registers only the second half's cache copies
+        static const int ip549_pipe2 = getenv("IP549_PIPE2") ? atoi(getenv("IP549_PIPE2")) : 0;
+        if (ip549_pipe2 > 0 && u_batch.n_tokens > ip549_pipe2) return false;
+    }
     if (qsa_pooled_stale) return false; // the rebuild needs a graph with the full pooling window
     auto the_prev = cparams.mtp_op_type == MTP_OP_NONE ? prev.get() : prev_mtp.get();
     if (!the_prev || !the_prev->graph) return false;

@@ -121,12 +121,12 @@ struct llm_build_context {
     const float norm_eps;
     const float norm_rms_eps;
 
-    const int32_t n_tokens;
+    int32_t n_tokens;       // IP-549 step 21: a half's count while build_qwen4exp builds that half
     int32_t n_tokens_seg;   // token count of the segment being built (n_tokens unless replaying)
     const int32_t n_kv;     // size of KV cache to consider (n_kv <= kv_self.size)
     const int32_t n_outputs;
     const int32_t n_outputs_enc;
-    const int32_t kv_head;  // index of where we store new KV data in the cache
+    int32_t kv_head;        // index of where we store new KV data in the cache (IP-549 step 21: the half's first cell)
     const int32_t swa_head; // same, for --swa-compress layers; equals kv_head otherwise
     const int32_t n_ctx_orig;
 
