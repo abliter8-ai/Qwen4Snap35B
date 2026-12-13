@@ -31725,6 +31725,19 @@ static int      g_zc = -1;                         // IP549_ZC
 static size_t   g_zc_region = (size_t) 57 << 20;   // IP549_ZC_MB: one region for a group of products
 static int      g_zc_regions = 3;                  // IP549_ZC_REGIONS: regions that the groups of a coprocessor use in turn
 static uint64_t g_zc_plans = 0, g_zc_bytes = 0, g_zc_copy_bytes = 0;
+// IP-549 step 13: dispatch log
+static int      g_dlog = -1;
+static int64_t  g_dlog_last_end = 0;
+static void ip549_dlog(const char * kind, int sess, const char * name, int n, int64_t t_send, double dsp_ms) {
+    if (g_dlog < 0) { const char * e = getenv("IP549_DISPATCH_LOG"); g_dlog = e ? atoi(e) : 0; }
+    const int64_t now = ggml_time_us();
+    if (g_dlog > 0) {
+        g_dlog--;
+        fprintf(stderr, "ip549-d: %s cop %d %-28s n %5d idle %7.2f ms round trip %6.2f ms coprocessor %6.2f ms\n", kind, sess, name, n,
+                g_dlog_last_end ? (t_send - g_dlog_last_end) / 1e3 : 0.0, (now - t_send) / 1e3, dsp_ms);
+    }
+    g_dlog_last_end = now;
+}
 static double   g_split_cpu_ms = 0, g_split_wait_ms = 0, g_split_dsp_ms = 0;
 
 static unsigned ip540_hash(const struct ggml_tensor * t) {
@@ -32470,6 +32483,7 @@ static int ip549_node(const struct ggml_compute_params * params, struct ggml_com
                     g_npu_products += (uint64_t) g->n;
                     g_npu_dsp_ms += m.t[3];
                     g_npu_ms += (ggml_time_us() - g->t_send) / 1e3;
+                    ip549_dlog("dense", g->sess, node->src[0]->name, g->n_tokens, g->t_send, m.t[3]);
                     if (g->n_cpu > 0) {
                         g_split_runs++;
                         g_split_tok_cpu += (uint64_t) g->n_cpu; g_split_tok_npu += (uint64_t) n_npu;
@@ -32792,6 +32806,7 @@ static void ip549_hot_finish_mt(const struct ggml_compute_params * params, struc
             g_hot_wait_ms += (ggml_time_us() - tw) / 1e3;
             g_hot_job.ok = r == (ssize_t) sizeof(m) && m.status >= 0;
             if (g_hot_job.ok) g_hot_job.dsp_ms = m.t[3];
+            if (g_hot_job.ok) ip549_dlog("hot  ", g_hot_job.L->sess[g_hot_job.a.kind], g_hot_job.a.w->name, g_hot_job.P, g_hot_job.t0, m.t[3]);
             else ip540_off("hot expert dispatch failed");
         }
     }

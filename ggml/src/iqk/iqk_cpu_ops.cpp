@@ -729,6 +729,60 @@ bool iqk_ssm_conv4(int nr, int nc, int nt,
     if (nt <= 32 || nc != 4 || nr%16 != 0) {
         return false;
     }
+    {
+        // IP-549 step 13: token by token for the rows of this thread (see scripts/ip549/apply_0012.py)
+        static int old_path = -1;
+        if (old_path < 0) { const char * e = getenv("IP549_REC_OLD"); old_path = e ? (atoi(e) & 1) : 0; }
+        const float * out_base = dst_silu ? dst_silu : dst;
+        const size_t xstep = nb11/sizeof(float);
+        const float * in_end  = x0_in + (size_t)(nt - 1)*xstep + nr;
+        const bool overlap = !(out_base + (size_t)nr*nt <= x0_in || out_base >= in_end) ||
+                             !(dst + (size_t)nr*nt + (size_t)nc*nr <= x0_in || dst >= in_end);
+        if (!old_path && !overlap && nb10 == sizeof(float) && nr <= 16384) {
+            const int nr16s = nr/16;
+            const int dr16s = (nr16s + nth - 1)/nth;
+            const int r0 = 16*std::min(nr16s, ith*dr16s);
+            const int r1 = 16*std::min(nr16s, ith*dr16s + dr16s);
+            const int n  = r1 - r0;
+            if (n <= 0) return true;
+            static thread_local std::vector<float> buf;
+            if ((int)buf.size() < 7*n + 16) buf.resize(7*n + 16);
+            float * c0 = buf.data(), * c1 = c0 + n, * c2 = c1 + n, * c3 = c2 + n;
+            float * h0 = c3 + n, * h1 = h0 + n, * h2 = h1 + n;   // the three inputs before the block, oldest first
+            const size_t cstep = nb21/sizeof(float), sstep = nb01/sizeof(float);
+            for (int r = 0; r < n; ++r) {
+                const float * cr = c_in + (size_t)(r0 + r)*cstep;
+                c0[r] = cr[0]; c1[r] = cr[1]; c2[r] = cr[2]; c3[r] = cr[3];
+                const float * sr = s0_in + (size_t)(r0 + r)*sstep;
+                h0[r] = sr[0]; h1[r] = sr[1]; h2[r] = sr[2];
+            }
+            const int nt4 = 4*(nt/4);   // the old code sums the last nt%4 tokens from zero: keep that, the bytes stay the same
+            for (int t = 0; t < nt; ++t) {
+                const float * xt = x0_in + r0 + (size_t)t*xstep;
+                const float * pa = t >= 3 ? xt - 3*xstep : t == 0 ? h0 : t == 1 ? h1 : h2;
+                const float * pb = t >= 2 ? xt - 2*xstep : t == 0 ? h1 : h2;
+                const float * pc = t >= 1 ? xt - 1*xstep : h2;
+                float * o = (float *)out_base + r0 + (size_t)t*nr;
+                const bool from_zero = t >= nt4;
+                for (int r = 0; r < n; r += 4) {
+                    float32x4_t s = from_zero ? vfmaq_f32(vdupq_n_f32(0.0f), vld1q_f32(pa + r), vld1q_f32(c0 + r))
+                                              : vmulq_f32(vld1q_f32(pa + r), vld1q_f32(c0 + r));
+                    s = vfmaq_f32(s, vld1q_f32(pb + r), vld1q_f32(c1 + r));
+                    s = vfmaq_f32(s, vld1q_f32(pc + r), vld1q_f32(c2 + r));
+                    s = vfmaq_f32(s, vld1q_f32(xt + r), vld1q_f32(c3 + r));
+                    if (dst_silu) s = v_silu(s);
+                    vst1q_f32(o + r, s);
+                }
+            }
+            // the state for the next block: the last four inputs of each row, oldest first
+            float * s = dst + (size_t)nr*nt;
+            for (int r = 0; r < n; ++r) {
+                float * sr = s + (size_t)(r0 + r)*cstep;
+                for (int ic = 0; ic < 4; ++ic) sr[ic] = x0_in[r0 + r + (size_t)(nt - 4 + ic)*xstep];
+            }
+            return true;
+        }
+    }
     int nr16 = nr/16;
     int dr16 = (nr16 + nth - 1)/nth;
     int ir0  = ith*dr16;

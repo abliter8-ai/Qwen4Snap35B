@@ -2078,12 +2078,213 @@ IQK_NOINLINE void iqk_fused_delta_net_rows(int n_heads, int gqa_ratio, int repea
     }
 }
 #endif
+#ifdef __ARM_NEON
+} // namespace
+#include <atomic>
+namespace {
+// IP-549 step 13: counts for IP549_REC_STATS=1 (tokens of a slice in the sigma form and in the plain form)
+struct Ip549DnStats {
+    std::atomic<uint64_t> lazy{0}, plain{0}, clamped{0};
+    ~Ip549DnStats() {
+        if (getenv("IP549_REC_STATS") && lazy + plain > 0)
+            fprintf(stderr, "ip549: delta-net slices: %llu token steps in the sigma form, %llu in the plain form (%llu of them near the limits)\n",
+                    (unsigned long long) lazy.load(), (unsigned long long) plain.load(), (unsigned long long) clamped.load());
+    }
+};
+static Ip549DnStats g_ip549_dn;
+// IP-549 step 13: the row form of the prompt path for NEON (see the AVX2 function above and scripts/ip549/apply_0012.py).
+// A task is (head, kRows rows of the state). The slice is kept as S[col*kRows + row], 16 KB for head_dim 128.
+template <int head_dim>
+IQK_NOINLINE void iqk_fused_delta_net_rows_neon(int n_heads, int gqa_ratio, int repeat_type, int n_tokens, int n_seqs,
+        size_t vnb1, size_t vnb2, size_t vnb3,
+        const float * q_data, const float * k_data, const float * v_data, const float * g_data, const float * beta_data,
+        const float * state_in, float * out_data, float * state_out, int ith, int nth) {
+    constexpr int kRows = 32;
+    constexpr int kV = kRows/4;
+    static_assert(head_dim % kRows == 0);
+    constexpr int nblock = head_dim/kRows;
+    const int ntask = n_heads * n_seqs * nblock;
+    const int tasks_per_thread = (ntask + nth - 1)/nth;
+    const int first = ith*tasks_per_thread;
+    const int last  = std::min(ntask, first + tasks_per_thread);
+
+    const float scale = 1.0f / sqrtf((float) head_dim);
+
+    alignas(64) float S[head_dim*kRows];
+    uint64_t n_lazy = 0, n_plain = 0, n_clamped = 0;
+
+    for (int task = first; task < last; ++task) {
+        const int h_idx = task / nblock;
+        const int r0    = (task % nblock) * kRows;
+        const int batch_idx = h_idx / n_heads;
+        const int head_idx  = h_idx % n_heads;
+        const int head_idx_kq = repeat_type == 0 ? head_idx / gqa_ratio : head_idx % (n_heads/gqa_ratio);
+
+        const int qkv_head_offset_kq  = batch_idx * (head_dim * n_tokens * n_heads/gqa_ratio) + head_idx_kq * (head_dim * n_tokens);
+        const int qkv_token_stride = head_dim;
+        const int g_batch_offset   = batch_idx * n_tokens * n_heads;
+        const int state_head_offset = batch_idx * (head_dim * head_dim * n_heads) + head_idx * (head_dim * head_dim);
+        const int out_head_offset  = batch_idx * (head_dim * n_heads * n_tokens) + head_idx * head_dim + r0;
+        const int out_token_stride = head_dim * n_heads;
+
+        for (int col = 0; col < head_dim; ++col) {
+            std::memcpy(S + col*kRows, state_in + state_head_offset + col*head_dim + r0, kRows*sizeof(float));
+        }
+
+        const auto vmin = vdupq_n_f32(-1e6f);
+        const auto vmax = vdupq_n_f32( 1e6f);
+
+        // The state is kept as sigma * S: a token's decay then changes sigma only, and the update of the slice is one
+        // fused multiply-add for each element (it was a product, a fused multiply-add and two limits). The limits of
+        // +-1e6 are kept by a bound: bound >= the largest |state| of the slice. While the bound is under 1e6 no element
+        // can pass the limit. If it ever gets there, the slice goes back to the plain form with the limits (clamped).
+        float sigma = 1.0f;
+        bool clamped = false;
+        float bound;
+        {
+            auto vb = vdupq_n_f32(0.0f);
+            for (int i = 0; i < head_dim*kRows; i += 4) vb = vmaxq_f32(vb, vabsq_f32(vld1q_f32(S + i)));
+            bound = vmaxvq_f32(vb);
+            if (!(bound < 5e5f)) clamped = true;
+        }
+
+        const float * q_base = q_data + qkv_head_offset_kq;
+        const float * k_base = k_data + qkv_head_offset_kq;
+
+        // the sums of the first token: S times k and S times q
+        float32x4_t vp[kV], ov[kV];
+        for (int j = 0; j < kV; ++j) { vp[j] = vdupq_n_f32(0.0f); ov[j] = vdupq_n_f32(0.0f); }
+        for (int col = 0; col < head_dim; ++col) {
+            const auto kc = vld1q_dup_f32(k_base + col);
+            const auto qc = vld1q_dup_f32(q_base + col);
+            const float * sc = S + col*kRows;
+            for (int j = 0; j < kV; ++j) {
+                const auto u = vld1q_f32(sc + 4*j);
+                vp[j] = vfmaq_f32(vp[j], u, kc);
+                ov[j] = vfmaq_f32(ov[j], u, qc);
+            }
+        }
+
+        for (int t = 0; t < n_tokens; ++t) {
+            const float * q_t = q_base + t * qkv_token_stride;
+            const float * k_t = k_base + t * qkv_token_stride;
+            const float * v_t = v_data + batch_idx * vnb3 + head_idx * vnb2 + t * vnb1 + r0;
+
+            const float g_val    = g_data[g_batch_offset + t * n_heads + head_idx];
+            const float beta_raw = beta_data[g_batch_offset + t * n_heads + head_idx];
+
+            auto vqksum = vdupq_n_f32(0.0f);
+            auto vkmax  = vdupq_n_f32(0.0f);
+            for (int i = 0; i < head_dim; i += 4) {
+                const auto vk = vld1q_f32(k_t + i);
+                vqksum = vfmaq_f32(vqksum, vld1q_f32(q_t + i), vk);
+                vkmax  = vmaxq_f32(vkmax, vabsq_f32(vk));
+            }
+            const float kq_sum = vaddvq_f32(vqksum);
+            const float k_max  = vmaxvq_f32(vkmax);
+
+            const float beta_val = 1.0f / (1.0f + expf(-beta_raw));
+            const float decay    = expf(fminf(g_val, 50.0f));
+            const float attn_score = kq_sum * scale;
+
+            float * out_t = out_data + out_head_offset + t * out_token_stride;
+
+            const auto vsig  = vdupq_n_f32(sigma);
+            const auto vbeta = vdupq_n_f32(beta_val);
+            const auto vd    = vdupq_n_f32(decay);
+            const auto vsc   = vdupq_n_f32(scale);
+            const auto vas   = vdupq_n_f32(attn_score);
+            float32x4_t vn[kV];
+            auto vnmax = vdupq_n_f32(0.0f);
+            for (int j = 0; j < kV; ++j) {
+                // v_new = v * beta - v_prime * beta * decay;   out = out_val * decay * scale + v_new * attn_score
+                const auto sk = vmulq_f32(vp[j], vsig);
+                const auto sq = vmulq_f32(ov[j], vsig);
+                vn[j] = vfmsq_f32(vmulq_f32(vld1q_f32(v_t + 4*j), vbeta), vmulq_f32(sk, vbeta), vd);
+                vst1q_f32(out_t + 4*j, vfmaq_f32(vmulq_f32(vmulq_f32(sq, vd), vsc), vn[j], vas));
+                vnmax = vmaxq_f32(vnmax, vabsq_f32(vn[j]));
+            }
+
+            const bool has_next = t + 1 < n_tokens;
+            const float * k_n = has_next ? k_t + qkv_token_stride : k_t;
+            const float * q_n = has_next ? q_t + qkv_token_stride : q_t;
+            for (int j = 0; j < kV; ++j) { vp[j] = vdupq_n_f32(0.0f); ov[j] = vdupq_n_f32(0.0f); }
+
+            if (!clamped) {
+                bound = decay * bound + vmaxvq_f32(vnmax) * k_max;
+                if (!(bound < 5e5f)) clamped = true;
+            }
+            float sigma_new = sigma * decay;
+            if (clamped || !(sigma_new > 1e-12f && sigma_new < 1e12f)) {
+                // plain form for this token: S = sigma * slice first, then S = limit(S * decay + v_new (x) k)
+                for (int col = 0; col < head_dim; ++col) {
+                    const auto kc = vld1q_dup_f32(k_t + col);
+                    const auto kn = vld1q_dup_f32(k_n + col);
+                    const auto qn = vld1q_dup_f32(q_n + col);
+                    float * sc = S + col*kRows;
+                    for (int j = 0; j < kV; ++j) {
+                        auto u = vmulq_f32(vld1q_f32(sc + 4*j), vsig);
+                        u = vfmaq_f32(vmulq_f32(u, vd), vn[j], kc);
+                        u = vmaxq_f32(vminq_f32(u, vmax), vmin);
+                        vst1q_f32(sc + 4*j, u);
+                        vp[j] = vfmaq_f32(vp[j], u, kn);
+                        ov[j] = vfmaq_f32(ov[j], u, qn);
+                    }
+                }
+                sigma = 1.0f;
+                n_plain++; n_clamped += clamped;
+            } else {
+                // slice += (v_new / sigma_new) (x) k, and the sums of the next token in the same pass
+                const auto vinv = vdupq_n_f32(1.0f / sigma_new);
+                float32x4_t w[kV];
+                for (int j = 0; j < kV; ++j) w[j] = vmulq_f32(vn[j], vinv);
+                for (int col = 0; col < head_dim; ++col) {
+                    const auto kc = vld1q_dup_f32(k_t + col);
+                    const auto kn = vld1q_dup_f32(k_n + col);
+                    const auto qn = vld1q_dup_f32(q_n + col);
+                    float * sc = S + col*kRows;
+                    for (int j = 0; j < kV; ++j) {
+                        const auto u = vfmaq_f32(vld1q_f32(sc + 4*j), w[j], kc);
+                        vst1q_f32(sc + 4*j, u);
+                        vp[j] = vfmaq_f32(vp[j], u, kn);
+                        ov[j] = vfmaq_f32(ov[j], u, qn);
+                    }
+                }
+                sigma = sigma_new;
+                n_lazy++;
+            }
+        }
+
+        // back to the plain form, inside the limits
+        {
+            const auto vsig = vdupq_n_f32(sigma);
+            for (int i = 0; i < head_dim*kRows; i += 4) {
+                vst1q_f32(S + i, vmaxq_f32(vminq_f32(vmulq_f32(vld1q_f32(S + i), vsig), vmax), vmin));
+            }
+        }
+
+        for (int col = 0; col < head_dim; ++col) {
+            std::memcpy(state_out + state_head_offset + col*head_dim + r0, S + col*kRows, kRows*sizeof(float));
+        }
+    }
+    g_ip549_dn.lazy += n_lazy; g_ip549_dn.plain += n_plain; g_ip549_dn.clamped += n_clamped;
+}
+#endif
 template <int head_dim>
 void iqk_fused_delta_net_impl(int n_heads, int gqa_ratio, int repeat_type, int n_tokens, int n_seqs,
         size_t vnb1, size_t vnb2, size_t vnb3,
         const float * q_data, const float * k_data, const float * v_data, const float * g_data, const float * beta_data,
         const float * state_in, float * out_data, float * state_out, float * saved_steps, int state_step_stride, int ith, int nth) {
 #ifdef __ARM_NEON
+    {
+        static int old_path = -1;
+        if (old_path < 0) { const char * e = getenv("IP549_REC_OLD"); old_path = e ? (atoi(e) & 2) : 0; }
+        if (!old_path && n_tokens >= 32 && !saved_steps) {
+            iqk_fused_delta_net_rows_neon<head_dim>(n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, vnb1, vnb2, vnb3,
+                    q_data, k_data, v_data, g_data, beta_data, state_in, out_data, state_out, ith, nth);
+            return;
+        }
+    }
     iqk_fused_delta_net_neon_impl<head_dim>(n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs, vnb1, vnb2, vnb3,
             q_data, k_data, v_data, g_data, beta_data, state_in, out_data, state_out, saved_steps, state_step_stride, ith, nth);
     return;

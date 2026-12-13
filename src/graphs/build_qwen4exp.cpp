@@ -650,7 +650,8 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
 
             ggml_tensor * selected = nullptr;
             if (top_k && !gathered && flash_attn && !kv_self.k_l[il]->extra && !kv_self.v_l[il]->extra) {
-                int n_kv_min = ggml_backend_buffer_is_host(kv_self.k_l[il]->buffer) ? 3*n_pad : 8*n_pad;
+                static const float ip549_gather_x = getenv("IP549_QSA_GATHER_X") ? (float) atof(getenv("IP549_QSA_GATHER_X")) : 1.5f;
+                int n_kv_min = ggml_backend_buffer_is_host(kv_self.k_l[il]->buffer) ? (int) (ip549_gather_x*n_pad) : 8*n_pad;
                 if (n_kv_min <= n_kv) {
                     selected = ggml_indexer_mask_to_index(ctx0, KQ_mask, top_k, n_pad);
                     cb(selected, "qsa_mask_idx", il);
