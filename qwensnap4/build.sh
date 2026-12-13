@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Builds the QwenSnap4 lane on the device from this repository: the engine (this tree: ik_llama.cpp c1ff7dc1 and the
-# QwenSnap4 commits on it), the NPU coprocessor (qwensnap4/npud) and a stage folder with every file of the lane.
+# Builds the Qwen4Snap35B lane on the device from this repository: the engine (this tree: ik_llama.cpp c1ff7dc1 and the
+# Qwen4Snap35B commits on it), the NPU coprocessor (qwensnap4/npud) and a stage folder with every file of the lane.
 # Needs: the Hexagon runtime in ~/inference/q9b-handoff/npu-iq (qwensnap4/hexagon/build.sh), the private FastRPC library
 # in ~/inference/ip549/fastrpc-lane (qwensnap4/fastrpc/build.sh), cmake, ninja, gcc/g++.
 # The build uses the 8 cores and some GB of memory: on a 32 GB device stop the lane first (sudo systemctl stop snap-qwen4).
@@ -38,7 +38,7 @@ install -m 755 "$Q/lane/serve.sh" "$S/serve.sh"
 for f in chat_template.jinja hot-usage.tsv draft-vocab.txt pipe2-costs.tsv; do install -m 644 "$Q/lane/$f" "$S/$f"; done
 {
   echo "built $(date -u +%FT%TZ) on $(hostname) by qwensnap4/build.sh"
-  echo "QwenSnap4 $REV ($([ "$DIRTY" = 0 ] && echo clean || echo "$DIRTY files changed"))"
+  echo "Qwen4Snap35B $REV ($([ "$DIRTY" = 0 ] && echo clean || echo "$DIRTY files changed"))"
   echo "coprocessor: npud.c $(sha256sum "$Q/npud/npud.c" | cut -c1-16) + npud_guard.cpp $(sha256sum "$Q/npud/npud_guard.cpp" | cut -c1-16)"
   echo "Hexagon ggml runtime: $L ($(head -1 "$L/COMMIT.txt" | cut -c1-12), $(sha256sum "$L/lib/libggml-htp-v73.so" | cut -c1-16) htp-v73)"
   ( cd "$S" && sha256sum bin/* fastrpc/libcdsprpc.so.1.0.0 serve.sh chat_template.jinja hot-usage.tsv draft-vocab.txt pipe2-costs.tsv )
