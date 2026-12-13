@@ -1266,6 +1266,27 @@ inline void multi_add_unary_64(int ne0, int nsum, const float * gate, const floa
 #endif
 }
 
+#if defined(__ARM_NEON) && defined(__aarch64__)
+namespace {
+// IP-549: the non-AVX2 path above calls scalar expf 64 times per block
+inline void multi_add_unary_64_neon(int ne0, int nsum, const float * gate, const float * up, float * dst, float scale) {
+    float32x4_t acc[16];
+    for (int j = 0; j < 16; ++j) acc[j] = vdupq_n_f32(0.0f);
+    const auto one = vdupq_n_f32(1.0f);
+    for (int row = 0; row < nsum; ++row) {
+        for (int j = 0; j < 16; ++j) {
+            auto g = vaddq_f32(one, v_expf(vnegq_f32(vld1q_f32(gate + 4*j))));
+            acc[j] = vaddq_f32(acc[j], vdivq_f32(vld1q_f32(up + 4*j), g));
+        }
+        gate += ne0;
+        up   += ne0;
+    }
+    const auto vs = vdupq_n_f32(scale);
+    for (int j = 0; j < 16; ++j) vst1q_f32(dst + 4*j, vmulq_f32(vs, acc[j]));
+}
+}
+#endif
+
 void iqk_op_multiadd_unary_scale(struct ggml_tensor * dst, int ith, int nth) {
     GGML_ASSERT(dst->type == GGML_TYPE_F32 && dst->ne[2] == 1 && dst->ne[3] == 1 && ggml_is_contiguous(dst));
     GGML_ASSERT(dst->ne[0] % 64 == 0);
@@ -1308,6 +1329,19 @@ void iqk_op_multiadd_unary_scale(struct ggml_tensor * dst, int ith, int nth) {
     int first = npt*ith*64;
     if (first >= nelem) return;
     int last = std::min(nelem, first + 64*npt);
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    // IP-549: prompt blocks (32 rows or more) take the NEON path. Smaller batches (decode, drafts) keep the scalar
+    // path, so their results are the same bits as before.
+    static const bool old_path = [] { const char * e = getenv("IP549_OLD"); return e && (atoi(e) & 2); }();
+    if (dst->ne[1] >= 32 && !old_path) {
+        for (int i = first; i < last; i += 64) {
+            int row = i / ne0;
+            int i0  = i - row*ne0;
+            multi_add_unary_64_neon(ne0, nused, x + row*ne0*nused + i0, y + row*ne0*nused + i0, z + i, scale);
+        }
+        return;
+    }
+#endif
     for (int i = first; i < last; i += 64) {
         int row = i / ne0;
         int i0  = i - row*ne0;

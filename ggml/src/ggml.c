@@ -26845,6 +26845,13 @@ static int ggml_compare_i32(const void * a, const void * b) {
     return (x > y) - (x < y);
 }
 
+// IP-549: the top-k of prompt blocks arrives in cell order, so the sort is not necessary
+static inline void ip549_sort_i32(int32_t * a, int n) {
+    for (int j = 1; j < n; ++j) {
+        if (a[j-1] > a[j]) { qsort(a, n, sizeof(int32_t), ggml_compare_i32); return; }
+    }
+}
+
 static void ggml_compute_forward_mask_topk_to_idx(const struct ggml_compute_params * params,
         struct ggml_tensor * dst) {
     const struct ggml_tensor * src  = dst->src[0];
@@ -26882,7 +26889,7 @@ static void ggml_compute_forward_mask_topk_to_idx(const struct ggml_compute_para
                 const float * x = (const float *)((const char *)src->data + i1*src->nb[1]);
                 for (int j = 0; j < ntopk; ++j) if (x[t[j]] == 0.0f) cols[nc++] = t[j];
             }
-            qsort(cols, nc, sizeof(int32_t), ggml_compare_i32);
+            ip549_sort_i32(cols, nc);
             for (int j = 0; j < nc; ++j) y[j] = cols[j];
             continue;
         }
@@ -26909,7 +26916,7 @@ static void ggml_compute_forward_mask_topk_to_idx(const struct ggml_compute_para
         for (int j = 0; j < ntopk; ++j) {
             if (t[j] < n) cols[nc++] = t[j];
         }
-        qsort(cols, nc, sizeof(int32_t), ggml_compare_i32);
+        ip549_sort_i32(cols, nc);
         for (int j = 0; j < nc; ++j) y[idx++] = ne00 + cols[j];
     }
 }

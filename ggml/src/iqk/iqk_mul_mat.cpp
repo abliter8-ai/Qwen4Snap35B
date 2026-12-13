@@ -2572,6 +2572,31 @@ template <int nrc_y> inline void iqk_mul_f32_f32_r(int n_per_row, int n_rows, si
 #endif
 }
 
+// IP-549: the cells with the ntop largest values, in increasing cell order. Equal values at the cut go to the
+// lowest cells. out has room for n entries and is also the work area.
+static inline void iqk_select_topk(int n, int ntop, const float * v, int32_t * out) {
+    auto tmp = (float *)out;
+    std::memcpy(tmp, v, n*sizeof(float));
+    std::nth_element(tmp, tmp + ntop - 1, tmp + n, std::greater<float>());
+    const float t = tmp[ntop-1];
+    int n_gt = 0;
+    for (int j = 0; j < ntop - 1; ++j) n_gt += tmp[j] > t;
+    int ties = ntop - n_gt;
+    int k = 0;
+    for (int j = 0; j < n; ++j) {
+        const float x = v[j];
+        const int eq = x == t;
+        out[k] = j;
+        k += int(x > t) | (eq & int(ties > 0));
+        ties -= eq;
+    }
+    for (; k < ntop; ++k) out[k] = 0;
+}
+static bool ip549_old(int bit) {
+    static const int old = [] { const char * e = getenv("IP549_OLD"); return e ? atoi(e) : 0; }();
+    return (old & bit) != 0;
+}
+
 size_t iqk_idx_topk_work_buffer_size(const struct ggml_tensor * dst, int nthread) {
     auto k = dst->src[0];
     auto q = dst->src[1];
@@ -2845,14 +2870,16 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
                 }
                 continue;
             }
-            for (int j = 0; j < n_kv; ++j) sorted[j] = j;
             if (c) {
                 iqk_indexer_mask_row(m, iq, 0, n_kv, score_c);
                 auto idx = (const int32_t *)c->data;
                 for (int j = 0; j < n_kv; ++j) score_c[j] += score[idx[j]];
-                std::partial_sort(sorted, sorted + n_top_k, sorted + n_kv, [score_c] (int32_t l, int32_t r) -> bool { return score_c[l] > score_c[r]; });
+            }
+            if (!ip549_old(1)) {
+                iqk_select_topk(n_kv, n_top_k, score_c, sorted);
             } else {
-                std::partial_sort(sorted, sorted + n_top_k, sorted + n_kv, [score] (int32_t l, int32_t r) -> bool { return score[l] > score[r]; });
+                for (int j = 0; j < n_kv; ++j) sorted[j] = j;
+                std::partial_sort(sorted, sorted + n_top_k, sorted + n_kv, [score_c] (int32_t l, int32_t r) -> bool { return score_c[l] > score_c[r]; });
             }
             std::memcpy((char *)dst->data + dst->nb[1]*iq, sorted, n_top_k*sizeof(int32_t));
         }
