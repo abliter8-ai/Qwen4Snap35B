@@ -455,6 +455,59 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
             auto work_k = (char *)work_buffer_in + ith*work_size;
             auto work_v = work_k + row_size_k*indexer->ne[0];
             auto work_m = (ggml_fp16_t *)(work_v + row_size_v*indexer->ne[0]);
+            static const bool ip549_inplace = !getenv("IP549_QSA_INPLACE") || atoi(getenv("IP549_QSA_INPLACE")) != 0;
+            if (ip549_inplace && k != v && neq2/nek2 == 8 && Dk == 256 && Dv == 256 &&
+                int_type_k_in == GGML_TYPE_Q8_0 && int_type_v == GGML_TYPE_Q8_0) {
+                // IP-549 step 14: the selected rows are read in place through row tables
+                thread_local std::vector<const char *> rows;
+                thread_local std::vector<char> zero;
+                const size_t rk = row_size_k/nek2, rv = row_size_v/nek2;
+                if (zero.size() < std::max(rk, rv)) zero.assign(std::max(rk, rv), 0);
+                rows.resize(2*size_t(nkv));
+                const char ** rows_k = rows.data();
+                const char ** rows_v = rows_k + nkv;
+                for (int iq = first; iq < first + neq1_this_thread; ++iq) {
+                    auto idx = (const int *)((const char *)indexer->data + iq*indexer->nb[1]);
+                    auto M = mask ? (const ggml_fp16_t *)((const char *)mask + iq*size_t(stride_m)) : nullptr;
+                    int last_found = -1;
+                    for (int j = 0; j < nkv; ++j) {
+                        if (idx[j] >= 0) {
+                            work_m[j] = M ? M[idx[j]] : h_zero;
+                            last_found = j;
+                        } else {
+                            work_m[j] = h_inf;
+                        }
+                    }
+                    if (last_found < 0) continue;
+                    ++last_found;
+                    const int this_nkv = 32*((last_found + 31)/32);
+                    GGML_ASSERT(this_nkv <= nkv);
+                    auto this_q = (const char *)q + iq*stride_q;
+                    auto this_qkv = qkv + iq*ne1*nb1/sizeof(float);
+                    for (int ik2 = 0; ik2 < nek2; ++ik2) {
+                        for (int j = 0; j < this_nkv; ++j) {
+                            if (idx[j] >= 0) {
+                                rows_k[j] = (const char *)k + size_t(idx[j])*stride_k + ik2*rk;
+                                rows_v[j] = (const char *)v + size_t(idx[j])*stride_v + ik2*rv;
+                            } else {
+                                rows_k[j] = zero.data();
+                                rows_v[j] = zero.data();
+                            }
+                        }
+                        ip549_rows_tl.k_data = (const char *) rows_k; ip549_rows_tl.k_rows = rows_k;
+                        ip549_rows_tl.v_data = (const char *) rows_v; ip549_rows_tl.v_rows = rows_v;
+                        const bool ok = iqk_flash_attn_impl(int_type_k_in, int_type_v,
+                                    Dk, Dv, neq2/nek2, this_nkv, nbq2, row_size_k, row_size_v, 0, Dv,
+                                    (const float *)(this_q + ik2*(neq2/nek2)*nbq2),
+                                    (const char *) rows_k, (const char *) rows_v,
+                                    work_m, (const float *)sinks, 1, scale, softcap,
+                                    this_qkv + ik2*(neq2/nek2)*nb1/sizeof(float), nullptr, nullptr);
+                        ip549_rows_tl = Ip549RowsTL{};
+                        if (!ok) return false;
+                    }
+                }
+                return true;
+            }
             for (int iq = first; iq < first + neq1_this_thread; ++iq) {
                 auto idx = (const int *)((const char *)indexer->data + iq*indexer->nb[1]);
                 auto M = mask ? (const ggml_fp16_t *)((const char *)mask + iq*size_t(stride_m)) : nullptr;

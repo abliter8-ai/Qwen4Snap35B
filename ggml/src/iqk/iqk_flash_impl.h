@@ -9,6 +9,15 @@
 #include <cstdint>
 #include <cstddef>
 
+// IP-549 step 14: a K or V helper built on one of these data pointers reads its rows through the table
+struct Ip549RowsTL {
+    const char * k_data = nullptr;
+    const char * v_data = nullptr;
+    const char * const * k_rows = nullptr;
+    const char * const * v_rows = nullptr;
+};
+inline thread_local Ip549RowsTL ip549_rows_tl;
+
 struct IQKRelBias {
     const float * rs;
     const float * w;

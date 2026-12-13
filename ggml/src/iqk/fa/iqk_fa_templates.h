@@ -77,16 +77,22 @@ inline int mask_effective_nk1(const char * mask, int n_rows, int stride_m, int n
 }
 
 struct BaseHelper {
-    BaseHelper(const char * data, int stride) : data(data), block(data), stride(stride) {}
+    BaseHelper(const char * data, int stride) : data(data), block(data), stride(stride) {
+        // IP-549 step 14: rows in place through a table of row pointers
+        if (data && data == ip549_rows_tl.k_data) rows = ip549_rows_tl.k_rows;
+        else if (data && data == ip549_rows_tl.v_data) rows = ip549_rows_tl.v_rows;
+    }
 
     //inline void set_block(int k1) { block = data + k1*k_step*stride; }
-    inline void reset_block() { block = data; }
-    inline void next_block(int step) { block += step*stride; }
-    inline const char * lblock(int l1) const { return block + l1*stride; }
+    inline void reset_block() { block = data; rpos = 0; }
+    inline void next_block(int step) { block += step*stride; rpos += step; }
+    inline const char * lblock(int l1) const { return rows ? rows[rpos + l1] : block + l1*stride; }
 
     const char * data;
     const char * block;
     int stride;
+    const char * const * rows = nullptr;
+    int rpos = 0;
 
 };
 
@@ -358,14 +364,14 @@ struct HelperQ80R8 : public BaseHelper {
         Base::stride = (D/QK8_0)*sizeof(block_q8_0);
     }
 
-    static void repack(int nk, const char * q8_data, int q8_stride, block_q8_0_r8 * y) {
+    static void repack(int nk, const char * q8_data, int q8_stride, block_q8_0_r8 * y, const char * const * rows = nullptr) {
         constexpr int nblock = D/QK8_0;
         const block_q8_0 * x8[8];
 #ifdef __ARM_NEON
         int8x16x2_t m0, m1, m2, m3;
 #endif
         for (int row = 0; row < nk; row += 8) {
-            for (int k = 0; k < 8; ++k) x8[k] = (const block_q8_0 *)(q8_data + (row + k)*q8_stride);
+            for (int k = 0; k < 8; ++k) x8[k] = (const block_q8_0 *)(rows ? rows[row + k] : q8_data + (row + k)*q8_stride);
             for (int ib = 0; ib < nblock; ++ib) {
                 for (int k = 0; k < 8; ++k) y[ib].d[k] = x8[k][ib].d;
 #ifdef __AVX2__
@@ -1517,7 +1523,7 @@ void compute_helper_q(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, 
             int nk1_eff = mask_effective_nk1(mr, q_step, stride_m, nk1, k_step);
             for (int k1 = 0; k1 < nk1_eff/k_step; ++k1) {
                 fms.set_key_block(k1*k_step);
-                HelperQ80R8<Dk>::repack(k_step, kh.block, kh.stride, q8r8);
+                HelperQ80R8<Dk>::repack(k_step, kh.block, kh.stride, q8r8, kh.rows ? kh.rows + kh.rpos : nullptr);
                 KQHelper::mul_mask_kq(khr8, stride_m, q8r, mr, fms);
                 fqkv.accumulate_qkv(vh, fms);
                 kh.next_block(k_step);
@@ -1528,6 +1534,8 @@ void compute_helper_q(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, 
             return;
         }
     }
+    // IP-549 step 14: the paths below read K through block and stride, not through a row table
+    GGML_ASSERT(!kh.rows && !vh.rows);
 #if FA_TIMING
     Perf perf(false);
 #endif
