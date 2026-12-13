@@ -1,0 +1,21 @@
+// IP-540: FastRPC driver events during one session. Read-only kernel probes.
+kprobe:fastrpc_buf_alloc { @o[tid] = arg3; @sz[tid] = arg2; }
+kretprobe:fastrpc_buf_alloc /@o[tid]/ {
+  $p = *(uint64 *)@o[tid];
+  if (@sz[tid] >= 60000) { printf("%llu buf_alloc %s %d buf %lx size %lu ret %d\n", nsecs / 1000000, comm, tid, $p, @sz[tid], (int32)retval); }
+  @alloc[@sz[tid]] = count(); @live[$p] = @sz[tid];
+  delete(@o[tid]); delete(@sz[tid]);
+}
+kprobe:fastrpc_buf_free {
+  if (@live[arg0] >= 60000) { printf("%llu buf_free %s %d buf %lx size %lu\n", nsecs / 1000000, comm, tid, arg0, @live[arg0]); }
+  @free[@live[arg0]] = count(); delete(@live[arg0]);
+}
+kretprobe:fastrpc_internal_invoke /(int32)retval != 0/ { printf("%llu invoke_ret %s %d ret %d\n", nsecs / 1000000, comm, tid, (int32)retval); @invoke_err[(int32)retval, comm] = count(); }
+kprobe:fastrpc_req_mmap { printf("%llu req_mmap %s %d\n", nsecs / 1000000, comm, tid); }
+kprobe:fastrpc_req_munmap_impl { printf("%llu req_munmap %s %d buf %lx\n", nsecs / 1000000, comm, tid, arg1); }
+kprobe:fastrpc_req_mem_map { @memmap[comm] = count(); }
+kprobe:fastrpc_req_mem_unmap_impl { @memunmap[comm] = count(); }
+kprobe:fastrpc_free_map { @freemap[comm] = count(); }
+kprobe:fastrpc_device_release { printf("%llu device_release %s %d\n", nsecs / 1000000, comm, tid); }
+kprobe:fastrpc_user_free { printf("%llu user_free %s %d\n", nsecs / 1000000, comm, tid); }
+END { clear(@o); clear(@sz); }

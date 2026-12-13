@@ -1,0 +1,14 @@
+#version 450
+// IP-549: each invocation sums one 64 KiB part of the input buffer (see vkbw.c).
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer In { uvec4 d[]; };
+layout(std430, set = 0, binding = 1) buffer Out { uint s[]; };
+layout(push_constant) uniform PC { uint chunk; uint nchunks; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.nchunks) return;
+    uint base = i * pc.chunk;
+    uvec4 a = uvec4(0);
+    for (uint j = 0; j < pc.chunk; j++) a += d[base + j];
+    s[i & 65535u] = a.x + a.y + a.z + a.w;
+}

@@ -1,0 +1,86 @@
+--- a/src/dspqueue/dspqueue_cpu.c
++++ b/src/dspqueue/dspqueue_cpu.c
+@@ -175,7 +175,11 @@
+ static pthread_mutex_t qm_mutex = PTHREAD_MUTEX_INITIALIZER;
+ static pthread_cond_t qm_cond = PTHREAD_COND_INITIALIZER;
+ static pthread_cond_t qm_idle_cond = PTHREAD_COND_INITIALIZER;
+-static struct { remote_handle64 h; uint64_t qid; } qm_ring[QM_RING];
++static struct { remote_handle64 h; uint64_t qid; void *q; } qm_ring[QM_RING];
++// IP-549: no call for an empty request queue (see apply_qm_skip.py)
++static int qm_req_pending(void *qv);
++static int qm_skip_empty = -1;
++static unsigned long qm_made = 0, qm_dropped = 0;
+ static unsigned qm_head = 0, qm_tail = 0;
+ static int qm_inflight = 0;
+ static int qm_threads = -1; // -1 not read yet, 0 synchronous, >0 helper threads
+@@ -196,7 +200,21 @@
+     }
+     remote_handle64 h = qm_ring[qm_tail % QM_RING].h;
+     uint64_t qid = qm_ring[qm_tail % QM_RING].qid;
++    void *qp = qm_ring[qm_tail % QM_RING].q;
+     qm_tail++;
++    if (qm_skip_empty < 0) {
++      const char *e = getenv("DSPQUEUE_QM_SKIP_EMPTY");
++      qm_skip_empty = e ? atoi(e) != 0 : 1;
++    }
++    if (qm_skip_empty && qp && !qm_req_pending(qp)) {
++      // the call in flight before this one served the packet
++      qm_dropped++;
++      if (qm_inflight == 0 && qm_head == qm_tail) {
++        pthread_cond_broadcast(&qm_idle_cond);
++      }
++      continue;
++    }
++    qm_made++;
+     qm_inflight++;
+     pthread_mutex_unlock(&qm_mutex);
+     int32_t num_read = 0;
+@@ -234,7 +252,7 @@
+   return n > 0;
+ }
+ 
+-static void qm_submit(remote_handle64 h, uint64_t qid) {
++static void qm_submit(remote_handle64 h, uint64_t qid, void *q) {
+   int known = 0;
+   qm_is_user = 1;
+   pthread_mutex_lock(&qm_mutex);
+@@ -247,6 +265,7 @@
+   if (qm_head - qm_tail < QM_RING) {
+     qm_ring[qm_head % QM_RING].h = h;
+     qm_ring[qm_head % QM_RING].qid = qid;
++    qm_ring[qm_head % QM_RING].q = q;
+     qm_head++;
+   }
+   pthread_cond_signal(&qm_cond);
+@@ -340,6 +359,7 @@
+   if (qm_threads > 0 && getenv("DSPQUEUE_QM_STATS")) {
+     fprintf(stderr, "qm-async: calls/waited: queue close %lu/%lu, munmap %lu/%lu, handle close %lu/%lu, mmap %lu/%lu, other invoke %lu/%lu\n",
+             qm_calls[0], qm_waits[0], qm_calls[1], qm_waits[1], qm_calls[2], qm_waits[2], qm_calls[3], qm_waits[3], qm_calls[4], qm_waits[4]);
++    fprintf(stderr, "qm-async: queue_monitor calls made %lu, dropped for an empty queue %lu\n", qm_made, qm_dropped);
+   }
+ }
+ 
+@@ -1302,6 +1322,14 @@
+   }
+ }
+ 
++// IP-549: 1 when the request queue holds a packet that the DSP has not read
++static int qm_req_pending(void *qv) {
++  struct dspqueue *q = (struct dspqueue *)qv;
++  uint32_t r = 0, w = 0;
++  get_queue_state_write(q->header, &q->header->req_queue, NULL, &r, &w);
++  return r != w;
++}
++
+ static void get_queue_state_read(void *memory,
+                                  struct dspqueue_packet_queue_header *pq,
+                                  uint32_t *data_left, uint32_t *read_pos,
+@@ -1738,7 +1766,7 @@
+   // Queue Monitor firmware (glymur CDSP.HT.3.3) creates no DSP-side consumer
+   // thread; the host drives packet processing through queue_monitor.
+   if (getenv("DSPQUEUE_QUEUE_MONITOR") && qm_async()) {
+-    qm_submit(dq->dsp_handle, q->dsp_id);
++    qm_submit(dq->dsp_handle, q->dsp_id, q);
+   } else if (getenv("DSPQUEUE_QUEUE_MONITOR")) {
+     int32_t num_read = 0;
+     AEEResult mErr = dspqueue_rpc_queue_monitor(dq->dsp_handle, q->dsp_id, &num_read);

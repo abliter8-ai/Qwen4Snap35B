@@ -1,0 +1,28 @@
+[Unit]
+Description=Qwen4-35B-A3B lane :8091 - ik engine with NPU prefill coprocessor (IP-542)
+After=network-online.target
+Wants=network-online.target
+Conflicts=snap-q9b.service snap-q9b-cpu.service snap-q9b-npu.service
+StartLimitIntervalSec=900
+StartLimitBurst=4
+
+[Service]
+Type=simple
+User=<device user>
+WorkingDirectory=~/inference/qwen4-lane
+EnvironmentFile=-~/inference/qwen4-lane/lane.env
+ExecStartPre=/bin/sh -c 'for i in $(seq 180); do for d in /sys/class/remoteproc/*; do [ "$(cat $d/name)" = cdsp ] && [ "$(cat $d/state)" = running ] && [ -e /dev/fastrpc-cdsp ] && exit 0; done; sleep 1; done; echo "cdsp not running after 180 s" >&2; exit 1'
+TimeoutStartSec=420
+ExecStart=/bin/bash ~/inference/qwen4-lane/serve.sh
+# the stop is complete only when the coprocessor has closed its DSP session (it exits when the server closes its socket)
+ExecStopPost=/bin/sh -c 'for i in $(seq 300); do pgrep -x npud >/dev/null || exit 0; sleep 0.2; done; echo "npud still running after 60 s" >&2'
+Restart=on-failure
+RestartSec=20
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStopSec=120
+SendSIGKILL=no
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

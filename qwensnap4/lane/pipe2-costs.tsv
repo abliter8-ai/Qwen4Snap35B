@@ -1,0 +1,106 @@
+GET_ROWS	token_embd.weight	bf16	394.0
+REPEAT			1365.3
+FUSED_RMS_NORM	hc_attn_norm.weight	f32	1576.9
+MUL_MAT	hc_attn_down.weight	q8_0	1803.1
+MUL_MAT	hc_attn_inject.weight	q8_0	30.2
+SCALE			70.7
+SILU			82.7
+MUL_MAT	hc_attn_up.weight	q8_0_r8	1133.0
+MULTI_ADD_UNARY_SCALE			1024.6
+MUL_MAT	attn_qkv.weight	q4_K	6057.4
+MUL_MAT	attn_gate.weight	q4_K	154.8
+MUL_MAT	ssm_beta.weight	bf16	614.5
+MUL_MAT	ssm_alpha.weight	bf16	547.1
+SSM_CONV	ssm_conv1d.weight	f32	1737.8
+L2_NORM			687.9
+ADD	ssm_dt.bias	f32	59.2
+SOFTPLUS			56.9
+MUL	ssm_a	f32	35.4
+DELTA_NET			8461.7
+CPY			94.0
+CONT			333.6
+FUSED_RMS_NORM	ssm_norm.weight	f32	518.2
+FUSED_MUL_UNARY			718.1
+MUL_MAT	ssm_out.weight	q6_k_r4	2819.4
+FMA			1124.8
+FUSED_RMS_NORM	hc_ffn_norm.weight	f32	1644.4
+MUL_MAT	hc_ffn_down.weight	q8_0	1641.4
+MUL_MAT	hc_ffn_inject.weight	q8_0	36.1
+MUL_MAT	hc_ffn_up.weight	q8_0_r8	1090.9
+MUL_MAT	ffn_gate_inp.weight	f32	731.0
+SOFT_MAX			254.4
+SUM_ROWS			59.0
+MOE_FUSED_UP_GATE	ffn_up_exps.weight	iq2_xxs_r4	25071.9
+MUL_MAT_ID	ffn_down_exps.weight	iq3_s_r4	13557.1
+MUL_MULTI_ADD			818.5
+FUSED_UP_GATE	ffn_up_shexp.weight	q8_0_r8	2884.8
+MUL_MAT	ffn_down_shexp.weight	q8_0_r8	942.0
+MUL_MAT	ffn_gate_inp_shexp.weight	f32	134.5
+SIGMOID			20.3
+MUL			343.2
+ADD			314.2
+GET_ROWS			413.6
+MUL_MAT	ple_value.weight	bf16	5624.0
+MUL_MAT	ple_key.weight	bf16	141.2
+FUSED_RMS_NORM	ple_norm_key.weight	f32	2800.0
+FUSED_RMS_NORM	ple_norm_query.weight	f32	1636.8
+SGN			92.5
+ABS			39.8
+CLAMP			54.7
+SQRT			38.3
+FUSED_RMS_NORM	ple_norm_conv.weight	f32	1613.7
+CONCAT			2189.3
+CONT	ple_conv1d.weight (view)	bf16	4.0
+CPY	ple_conv1d.weight (view) (cont) (reshaped)	bf16	2.5
+MUL	ple_conv1d.weight (view) (cont) (reshaped) (copy)	f32	1200.8
+MUL_MAT	attn_qkv.weight	iq4_xs	6143.6
+MUL_MAT	attn_gate.weight	iq4_xs	167.0
+MUL_MAT	ssm_out.weight	q5_k_r4	2722.8
+MOE_FUSED_UP_GATE	ffn_up_exps.weight	iq1_m	28973.3
+MUL_MAT_ID	ffn_down_exps.weight	iq2_xxs_r4	15517.3
+MUL_MAT	ssm_out.weight	q4_k_r4	2631.1
+MUL_MAT_ID	ffn_down_exps.weight	iq2_xs_r4	18677.2
+MUL_MAT	indexer.k_proj.weight	bf16	5115.3
+MULTI_ADD			164.0
+FUSED_RMS_NORM	indexer.k_norm.weight	f32	123.3
+ROPE			204.1
+SET_ROWS			130.2
+MUL_MAT	attn_q.weight	iq4_xs_r8	29.4
+MUL_MAT	attn_k.weight	bf16	15.4
+MUL_MAT	attn_v.weight	bf16	40.1
+FUSED_RMS_NORM	attn_q_norm.weight	f32	607.6
+FUSED_RMS_NORM	attn_k_norm.weight	f32	104.7
+FLASH_ATTN_EXT			44450.5
+MUL_MAT	attn_output.weight	q5_k_r4	2672.1
+MOE_FUSED_UP_GATE	ffn_up_exps.weight	iq2_s_r4	27723.5
+MUL_MAT_ID	ffn_down_exps.weight	iq2_s_r4	17140.7
+MOE_FUSED_UP_GATE	ffn_up_exps.weight	iq2_xs_r4	29434.0
+MUL_MAT	attn_output.weight	q4_k_r4	4484.2
+MOE_FUSED_UP_GATE	ffn_up_exps.weight	iq3_s_r4	18546.7
+MUL_MAT	attn_qkv.weight	q5_K	6245.4
+MUL_MAT	attn_gate.weight	q5_K	174.3
+MUL_MAT	ssm_out.weight	iq4_xs_r8	2568.9
+MUL_MAT_ID	ffn_down_exps.weight	iq3_xxs_r4	15028.5
+MUL_MAT	attn_q.weight	q4_k_r4	13234.6
+MOE_FUSED_UP_GATE	ffn_up_exps.weight	iq3_xxs_r4	22846.8
+MUL_MAT	attn_q.weight	q5_k_r4	37.4
+MUL_MAT	attn_output.weight	q6_k_r4	2797.0
+RMS_NORM			938.1
+MUL	nextn.enorm.weight	f32	299.7
+MUL	nextn.hnorm.weight	f32	1251.2
+MUL_MAT	nextn.eh_proj.weight	q4_k_r4	55001.5
+MUL_MAT	hc_attn_down.weight	q4_K	3417.9
+MUL_MAT	hc_attn_inject.weight	q4_K	563.8
+MUL_MAT	hc_attn_up.weight	q4_k_r4	4190.2
+MUL_MAT	hc_ffn_down.weight	q4_K	3406.4
+MUL_MAT	hc_ffn_inject.weight	q4_K	570.0
+MUL_MAT	hc_ffn_up.weight	q4_k_r4	4686.0
+MOE_FUSED_UP_GATE	ffn_up_exps.weight	q4_k_r4	24199.8
+MUL_MAT_ID	ffn_down_exps.weight	q4_k_r4	14672.5
+FUSED_UP_GATE	ffn_up_shexp.weight	q4_k_r4	3262.0
+MUL_MAT	ffn_down_shexp.weight	q4_k_r4	1631.6
+MUL_MAT	indexer.q_proj.weight	bf16	673.5
+FUSED_RMS_NORM	indexer.q_norm.weight	f32	165.4
+INDEXER_TOPK			9050.7
+MASK_TOPK			267.3
+MASK_TO_IDX			693.3

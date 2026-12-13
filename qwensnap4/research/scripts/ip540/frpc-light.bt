@@ -1,0 +1,4 @@
+// IP-540: FastRPC session life per process (light: three probes). Read-only.
+kretprobe:fastrpc_internal_invoke /(int32)retval == -512/ { printf("%llu interrupted_invoke %s %d\n", nsecs / 1000000, comm, tid); }
+kprobe:fastrpc_device_release { printf("%llu device_release %s %d\n", nsecs / 1000000, comm, tid); }
+kprobe:fastrpc_user_free { printf("%llu user_free %s %d\n", nsecs / 1000000, comm, tid); }

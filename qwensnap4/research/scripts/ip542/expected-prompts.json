@@ -1,0 +1,84 @@
+{
+ "default": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "What is the capital of France?"
+   },
+   {
+    "role": "assistant",
+    "content": "The capital of France is Paris."
+   },
+   {
+    "role": "user",
+    "content": "And its population?"
+   }
+  ],
+  "kwargs": {},
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nWhat is the capital of France?<|im_end|>\n<|im_start|>assistant\n<think></think>The capital of France is Paris.<|im_end|>\n<|im_start|>user\nAnd its population?<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ "off": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "What is the capital of France?"
+   },
+   {
+    "role": "assistant",
+    "content": "The capital of France is Paris."
+   },
+   {
+    "role": "user",
+    "content": "And its population?"
+   }
+  ],
+  "kwargs": {
+   "reasoning_effort": "off"
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nWhat is the capital of France?<|im_end|>\n<|im_start|>assistant\n<think></think>The capital of France is Paris.<|im_end|>\n<|im_start|>user\nAnd its population?<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ "low": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "What is the capital of France?"
+   },
+   {
+    "role": "assistant",
+    "content": "The capital of France is Paris."
+   },
+   {
+    "role": "user",
+    "content": "And its population?"
+   }
+  ],
+  "kwargs": {
+   "reasoning_effort": "low"
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>user\nWhat is the capital of France?<|im_end|>\n<|im_start|>assistant\n<think></think>The capital of France is Paris.<|im_end|>\n<|im_start|>user\nAnd its population?<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ "system-off": {
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a careful assistant."
+   },
+   {
+    "role": "user",
+    "content": "What is the capital of France?"
+   },
+   {
+    "role": "assistant",
+    "content": "The capital of France is Paris."
+   },
+   {
+    "role": "user",
+    "content": "And its population?"
+   }
+  ],
+  "kwargs": {
+   "reasoning_effort": "off"
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>system\nYou are a careful assistant.<|im_end|>\n<|im_start|>user\nWhat is the capital of France?<|im_end|>\n<|im_start|>assistant\n<think></think>The capital of France is Paris.<|im_end|>\n<|im_start|>user\nAnd its population?<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ }
+}

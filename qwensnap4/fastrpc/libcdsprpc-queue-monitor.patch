@@ -1,0 +1,61 @@
+Proof-of-concept patch from qualcomm/fastrpc issue #377 (Derek Parks, 2026-10-27),
+against libcdsprpc a56e9d4. Adds dspqueue_rpc method 9 (queue_monitor), pumps the
+DSP-side queue monitor after each dspqueue write when DSPQUEUE_QUEUE_MONITOR=1, and
+lets the Hexagon SDK's FASTRPC_MAP_FD_EXTENDED (17) / FD_DELAYED_EXTENDED (18) map
+flags through. Re-check offsets against the local checkout (snap3: 1bd8835) before use.
+
+--- a/inc/dspqueue_rpc.h
++++ b/inc/dspqueue_rpc.h
+@@ -70,6 +70,7 @@
+ __QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(dspqueue_rpc_wait_signal)(remote_handle64 _h, int32_t* signal) __QAIC_HEADER_ATTRIBUTE;
+ __QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(dspqueue_rpc_cancel_wait_signal)(remote_handle64 _h) __QAIC_HEADER_ATTRIBUTE;
+ __QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(dspqueue_rpc_signal)(remote_handle64 _h) __QAIC_HEADER_ATTRIBUTE;
++__QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(dspqueue_rpc_queue_monitor)(remote_handle64 _h, uint64_t queue_id, int32_t* num_read) __QAIC_HEADER_ATTRIBUTE;
+ #ifndef dspqueue_rpc_URI
+ #define dspqueue_rpc_URI "file:///libdspqueue_rpc_skel.so?dspqueue_rpc_skel_handle_invoke&_modver=1.0"
+ #endif /*dspqueue_rpc_URI*/
+--- a/src/dspqueue/dspqueue_rpc_stub.c
++++ b/src/dspqueue/dspqueue_rpc_stub.c
+@@ -528,6 +528,12 @@
+    uint32_t _mid = 5;
+    return _stub_method_3(_handle, _mid, (uint64_t*)&queue_id, (uint32_t*)imported);
+ }
++/* Method 9 in the CDSP.HT.3.3 (glymur) dspqueue_rpc skel: run the DSP-side
++ * queue monitor (packet callback) for queue_id in this invoke's context. */
++__QAIC_STUB_EXPORT AEEResult __QAIC_STUB(dspqueue_rpc_queue_monitor)(remote_handle64 _handle, uint64_t queue_id, int32_t* num_read) __QAIC_STUB_ATTRIBUTE {
++   uint32_t _mid = 9;
++   return _stub_method_3(_handle, _mid, (uint64_t*)&queue_id, (uint32_t*)num_read);
++}
+ static __inline int _stub_method_4(remote_handle64 _handle, uint32_t _mid, uint32_t _rout0[1]) {
+    int _numIn[1] = {0};
+    remote_arg _pra[1] = {0};
+--- a/src/dspqueue/dspqueue_cpu.c
++++ b/src/dspqueue/dspqueue_cpu.c
+@@ -1553,6 +1553,15 @@
+
+   pthread_mutex_unlock(&q->mutex);
+   locked = 0;
++
++  // Queue Monitor firmware (glymur CDSP.HT.3.3) creates no DSP-side consumer
++  // thread; the host drives packet processing through queue_monitor.
++  if (getenv("DSPQUEUE_QUEUE_MONITOR")) {
++    int32_t num_read = 0;
++    AEEResult mErr = dspqueue_rpc_queue_monitor(dq->dsp_handle, q->dsp_id, &num_read);
++    FARF(ALWAYS, "%s: queue_monitor(0x%llx) returned 0x%x, num_read %d", __func__,
++         (unsigned long long)q->dsp_id, mErr, (int)num_read);
++  }
+   return 0;
+
+ bail:
+--- a/inc/fastrpc_internal.h
++++ b/inc/fastrpc_internal.h
+@@ -51,7 +51,8 @@
+ #define REMOTE_MAP_MAX_FLAG REMOTE_MAP_MEM_STATIC + 1
+
+ /* Max value of fastrpc_map_flags, used to validate range of supported flags */
+-#define FASTRPC_MAP_MAX FASTRPC_MAP_FD_NOMAP + 1
++/* +2: Hexagon SDK FASTRPC_MAP_FD_EXTENDED (17) / FD_DELAYED_EXTENDED (18), passed through to the DSP */
++#define FASTRPC_MAP_MAX FASTRPC_MAP_FD_NOMAP + 3
+
+ #if !(defined __qdsp6__) && !(defined __hexagon__)
+ static __inline uint32_t Q6_R_cl0_R(uint32_t num) {

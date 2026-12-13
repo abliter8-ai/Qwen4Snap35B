@@ -1,0 +1,1412 @@
+IP-549 step 22: native NPU kernels for IQ2_XS, IQ2_S and IQ3_XXS (and the 1/8 column scale of IQ2_XXS) in the Hexagon
+runtime of llama.cpp cc063c92, on top of the served W8A8 switches (apply_hex_w8a8_min.py).
+Source: Kyoufi/llama.cpp-sm8750-hexagon PR #4 (MIT licence, commit 49460b3a, 7 December 2026), ported from V79 to
+this tree: the registration hunks by hand, the grouped batched path reads the weight type from its parameters, the
+HVX vec-dot kernels are registered in matmul-hvx.c, and the expert product (hmx_f16_mm_id_2d) gets the column scale
+of the weight type (without it the IQ expert products were 1/8 of the reference).
+Apply in a llama.cpp tree at cc063c92 with the W8A8 switches: git apply hex-iq-native.patch. Build: hex_build_iq.sh.
+
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+index 74335e447..c344a138e 100644
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -3643,6 +3643,9 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
+                   "please update hexagon_type to match ggml_type");
+     static_assert((unsigned int) HTP_TYPE_IQ2_XXS == (unsigned int) GGML_TYPE_IQ2_XXS,
+                   "please update hexagon_type to match ggml_type");
++    static_assert((unsigned int) HTP_TYPE_IQ2_XS == (unsigned int) GGML_TYPE_IQ2_XS, "please update hexagon_type to match ggml_type");
++    static_assert((unsigned int) HTP_TYPE_IQ2_S == (unsigned int) GGML_TYPE_IQ2_S, "please update hexagon_type to match ggml_type");
++    static_assert((unsigned int) HTP_TYPE_IQ3_XXS == (unsigned int) GGML_TYPE_IQ3_XXS, "please update hexagon_type to match ggml_type");
+     static_assert((unsigned int) HTP_TYPE_IQ4_XS == (unsigned int) GGML_TYPE_IQ4_XS,
+                   "please update hexagon_type to match ggml_type");
+     static_assert((unsigned int) HTP_TYPE_IQ4_NL == (unsigned int) GGML_TYPE_IQ4_NL,
+diff --git a/ggml/src/ggml-hexagon/htp-kparams.cpp b/ggml/src/ggml-hexagon/htp-kparams.cpp
+index 65c4e5dfa..c55bea415 100644
+--- a/ggml/src/ggml-hexagon/htp-kparams.cpp
++++ b/ggml/src/ggml-hexagon/htp-kparams.cpp
+@@ -1302,6 +1302,9 @@ static bool htp_matmul_check_types(
+             case GGML_TYPE_IQ4_XS:
+             case GGML_TYPE_MXFP4:
+             case GGML_TYPE_IQ2_XXS:
++            case GGML_TYPE_IQ2_XS:
++            case GGML_TYPE_IQ2_S:
++            case GGML_TYPE_IQ3_XXS:
+             case GGML_TYPE_NVFP4:
+             case GGML_TYPE_Q4_K:
+             case GGML_TYPE_Q5_K:
+@@ -1355,6 +1358,9 @@ static bool htp_matmul_check_types(
+         case GGML_TYPE_IQ4_XS:
+         case GGML_TYPE_MXFP4:
+         case GGML_TYPE_IQ2_XXS:
++        case GGML_TYPE_IQ2_XS:
++        case GGML_TYPE_IQ2_S:
++        case GGML_TYPE_IQ3_XXS:
+         case GGML_TYPE_NVFP4:
+         case GGML_TYPE_Q4_K:
+         case GGML_TYPE_Q5_K:
+diff --git a/ggml/src/ggml-hexagon/htp-repack.cpp b/ggml/src/ggml-hexagon/htp-repack.cpp
+index 5e1bd570c..548053604 100644
+--- a/ggml/src/ggml-hexagon/htp-repack.cpp
++++ b/ggml/src/ggml-hexagon/htp-repack.cpp
+@@ -1549,6 +1549,86 @@ static void repack_tiled_iq2_xxs(void * data, const ggml_tensor * t, size_t offs
+         });
+ }
+ 
++
++// --- IQ2_XS (lossless 296 B tile: 32 rows x 8 B qs + 32 B scales + 8 B d_slice) ---
++static void repack_iq2_xs_tiled(ggml_tensor * t, const void * data, size_t offset, size_t size) {
++    repack_kquant_to_tiled_grid<block_iq2_xs>(t, data, offset, size, HTP_TENSOR_TILE_SIZE_IQ2_XS,
++        [](uint8_t * tile, const block_iq2_xs * b, int row, int kt_local) {
++            memcpy(tile + row * 8, &b->qs[kt_local * 4], 8);
++            tile[256 + row] = b->scales[kt_local];
++            if (row / 4 == kt_local) {
++                ((ggml_half *) (tile + 288))[row % 4] = b->d;
++            }
++        });
++}
++static void repack_tiled_iq2_xs(void * data, const ggml_tensor * t, size_t offset, size_t size) {
++    unpack_kquant_from_tiled_grid<block_iq2_xs>(data, t, offset, size, HTP_TENSOR_TILE_SIZE_IQ2_XS,
++        [](block_iq2_xs * b, const uint8_t * sb_tiles, size_t tile_size, int row) {
++            for (int kt_local = 0; kt_local < QK_K / 32; kt_local++) {
++                const uint8_t * tile = sb_tiles + kt_local * tile_size;
++                memcpy(&b->qs[kt_local * 4], tile + row * 8, 8);
++                b->scales[kt_local] = tile[256 + row];
++                if (row / 4 == kt_local) {
++                    b->d = ((const ggml_half *) (tile + 288))[row % 4];
++                }
++            }
++        });
++}
++
++// --- IQ2_S (lossless 328 B tile: 128 B qs_lo + 128 B signs + 32 B qh + 32 B scales + 8 B d_slice) ---
++static void repack_iq2_s_tiled(ggml_tensor * t, const void * data, size_t offset, size_t size) {
++    repack_kquant_to_tiled_grid<block_iq2_s>(t, data, offset, size, HTP_TENSOR_TILE_SIZE_IQ2_S,
++        [](uint8_t * tile, const block_iq2_s * b, int row, int kt_local) {
++            memcpy(tile +       row * 4, &b->qs[kt_local * 4],      4);
++            memcpy(tile + 128 + row * 4, &b->qs[32 + kt_local * 4], 4);
++            tile[256 + row] = b->qh[kt_local];
++            tile[288 + row] = b->scales[kt_local];
++            if (row / 4 == kt_local) {
++                ((ggml_half *) (tile + 320))[row % 4] = b->d;
++            }
++        });
++}
++static void repack_tiled_iq2_s(void * data, const ggml_tensor * t, size_t offset, size_t size) {
++    unpack_kquant_from_tiled_grid<block_iq2_s>(data, t, offset, size, HTP_TENSOR_TILE_SIZE_IQ2_S,
++        [](block_iq2_s * b, const uint8_t * sb_tiles, size_t tile_size, int row) {
++            for (int kt_local = 0; kt_local < QK_K / 32; kt_local++) {
++                const uint8_t * tile = sb_tiles + kt_local * tile_size;
++                memcpy(&b->qs[kt_local * 4],      tile +       row * 4, 4);
++                memcpy(&b->qs[32 + kt_local * 4], tile + 128 + row * 4, 4);
++                b->qh[kt_local]     = tile[256 + row];
++                b->scales[kt_local] = tile[288 + row];
++                if (row / 4 == kt_local) {
++                    b->d = ((const ggml_half *) (tile + 320))[row % 4];
++                }
++            }
++        });
++}
++
++// --- IQ3_XXS (lossless 392 B tile: 256 B qs + 128 B aux32 + 8 B d_slice) ---
++static void repack_iq3_xxs_tiled(ggml_tensor * t, const void * data, size_t offset, size_t size) {
++    repack_kquant_to_tiled_grid<block_iq3_xxs>(t, data, offset, size, HTP_TENSOR_TILE_SIZE_IQ3_XXS,
++        [](uint8_t * tile, const block_iq3_xxs * b, int row, int kt_local) {
++            memcpy(tile +       row * 8, &b->qs[kt_local * 8],      8);
++            memcpy(tile + 256 + row * 4, &b->qs[64 + kt_local * 4], 4);
++            if (row / 4 == kt_local) {
++                ((ggml_half *) (tile + 384))[row % 4] = b->d;
++            }
++        });
++}
++static void repack_tiled_iq3_xxs(void * data, const ggml_tensor * t, size_t offset, size_t size) {
++    unpack_kquant_from_tiled_grid<block_iq3_xxs>(data, t, offset, size, HTP_TENSOR_TILE_SIZE_IQ3_XXS,
++        [](block_iq3_xxs * b, const uint8_t * sb_tiles, size_t tile_size, int row) {
++            for (int kt_local = 0; kt_local < QK_K / 32; kt_local++) {
++                const uint8_t * tile = sb_tiles + kt_local * tile_size;
++                memcpy(&b->qs[kt_local * 8],      tile +       row * 8, 8);
++                memcpy(&b->qs[64 + kt_local * 4], tile + 256 + row * 4, 4);
++                if (row / 4 == kt_local) {
++                    b->d = ((const ggml_half *) (tile + 384))[row % 4];
++                }
++            }
++        });
++}
++
+ // --- NVFP4 (576 B tile: 4-K-grouped wb nibbles + 2 UE4M3 scales per row, one block-64 = 2 k-tiles) ---
+ 
+ #define NVFP4_TILE_NIBBLE_BYTES 512
+@@ -1738,6 +1818,15 @@ void htp_repack_tensor_tiled(ggml_tensor * tensor, const void * data, size_t siz
+         case GGML_TYPE_IQ2_XXS:
+             repack_iq2_xxs_tiled(tensor, data, 0, size);
+             break;
++        case GGML_TYPE_IQ2_XS:
++            repack_iq2_xs_tiled(tensor, data, 0, size);
++            break;
++        case GGML_TYPE_IQ2_S:
++            repack_iq2_s_tiled(tensor, data, 0, size);
++            break;
++        case GGML_TYPE_IQ3_XXS:
++            repack_iq3_xxs_tiled(tensor, data, 0, size);
++            break;
+         case GGML_TYPE_IQ4_XS:
+             repack_iq4_xs_tiled(tensor, data, 0, size);
+             break;
+@@ -1811,6 +1900,15 @@ void htp_unpack_tensor_tiled(void * data, const ggml_tensor * tensor, size_t off
+         case GGML_TYPE_IQ2_XXS:
+             repack_tiled_iq2_xxs(data, tensor, offset, size);
+             break;
++        case GGML_TYPE_IQ2_XS:
++            repack_tiled_iq2_xs(data, tensor, offset, size);
++            break;
++        case GGML_TYPE_IQ2_S:
++            repack_tiled_iq2_s(data, tensor, offset, size);
++            break;
++        case GGML_TYPE_IQ3_XXS:
++            repack_tiled_iq3_xxs(data, tensor, offset, size);
++            break;
+         case GGML_TYPE_IQ4_XS:
+             repack_tiled_iq4_xs(data, tensor, offset, size);
+             break;
+diff --git a/ggml/src/ggml-hexagon/htp-repack.h b/ggml/src/ggml-hexagon/htp-repack.h
+index 178d89e20..ce776fa0e 100644
+--- a/ggml/src/ggml-hexagon/htp-repack.h
++++ b/ggml/src/ggml-hexagon/htp-repack.h
+@@ -12,7 +12,7 @@ static inline bool htp_is_tiled_weight_type(enum ggml_type type) {
+            type == GGML_TYPE_Q4_0  || type == GGML_TYPE_Q4_1   ||
+            type == GGML_TYPE_Q5_0  || type == GGML_TYPE_Q5_1   ||
+            type == GGML_TYPE_MXFP4 || type == GGML_TYPE_IQ4_NL ||
+-           type == GGML_TYPE_NVFP4 || type == GGML_TYPE_IQ2_XXS ||
++           type == GGML_TYPE_NVFP4 || type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_XXS ||
+            type == GGML_TYPE_IQ4_XS ||
+            type == GGML_TYPE_Q8_0  || type == GGML_TYPE_Q6_K   ||
+            type == GGML_TYPE_Q2_K  || type == GGML_TYPE_Q3_K   ||
+diff --git a/ggml/src/ggml-hexagon/htp/hmx-mm-f16-kernels.h b/ggml/src/ggml-hexagon/htp/hmx-mm-f16-kernels.h
+index a111fd78e..6231fda1b 100644
+--- a/ggml/src/ggml-hexagon/htp/hmx-mm-f16-kernels.h
++++ b/ggml/src/ggml-hexagon/htp/hmx-mm-f16-kernels.h
+@@ -622,13 +622,116 @@ static void dequantize_tiled_weight_to_fp16_task_f8_e4m3_scaled(
+ }
+ 
+ // IQ2_XXS: int8 grid weights from the VTCM LUT, scaled by d / 8 * (2 * scale + 1) per row
++
++static void dequantize_tiled_weight_to_fp16_task_iq2_xs(
++        const tiled_dequantize_state_t * state,
++        uint32_t start_tile, uint32_t end_tile) {
++    const size_t          tile_stride = htp_tensor_get_tile_padded_size(HTP_TYPE_IQ2_XS);
++    const uint8_t *       tile        = state->src + (size_t) start_tile * tile_stride;
++    __fp16 * restrict     dst_ptr     = state->dst + (size_t) start_tile * HTP_MM_HMX_TILE_N_ELMS;
++    HVX_Vector v_d = Q6_V_vzero(), v_s01 = Q6_V_vzero(), v_s23 = Q6_V_vzero();
++    if (start_tile < end_tile) iq2xs_gather_issue(tile, &v_s01, &v_s23);
++    for (uint32_t t = start_tile; t < end_tile; t++) {
++        if (t == start_tile || (t & (IQ2XXS_TILES_PER_SB - 1)) == 0) {
++            v_d = iq2xs_gather_d(tile - (size_t) (t & (IQ2XXS_TILES_PER_SB - 1)) * tile_stride);
++        }
++        HVX_Vector v_c[2], v_w[8], v_ls0, v_ls1;
++        iq2xs_gather_wait(tile, v_c);
++        HVX_Vector cur_s01 = v_s01, cur_s23 = v_s23;
++        if (t + 1 < end_tile) iq2xs_gather_issue(tile + tile_stride, &v_s01, &v_s23);
++        iq2xs_decode_expand(tile, v_c, cur_s01, cur_s23, v_w, &v_ls0, &v_ls1);
++
++        HVX_Vector v_sc0 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(v_d, Q6_Vhf_equals_Vh(Q6_Vh_vpacke_VwVw(v_ls0, v_ls0))));
++        HVX_Vector v_sc1 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(v_d, Q6_Vhf_equals_Vh(Q6_Vh_vpacke_VwVw(v_ls1, v_ls1))));
++        HVX_Vector v_s0_dup = Q6_V_lo_W(Q6_W_vshuff_VVR(v_sc0, v_sc0, -2));
++        HVX_Vector v_s1_dup = Q6_V_lo_W(Q6_W_vshuff_VVR(v_sc1, v_sc1, -2));
++        #pragma unroll
++        for (int g = 0; g < 8; g++) {
++            HVX_Vector v_sc = (g < 4) ? v_s0_dup : v_s1_dup;
++            HVX_VectorPair vp16 = Q6_Wh_vunpack_Vb(v_w[g]);
++            HVX_VectorPair vp_k = Q6_W_vdeal_VVR(Q6_V_hi_W(vp16), Q6_V_lo_W(vp16), -4);
++            hvx_vmem(dst_ptr + (2 * g + 0) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_k)), v_sc));
++            hvx_vmem(dst_ptr + (2 * g + 1) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_k)), v_sc));
++        }
++        tile    += tile_stride;
++        dst_ptr += HTP_MM_HMX_TILE_N_ELMS;
++    }
++}
++
++static void dequantize_tiled_weight_to_fp16_task_iq2_s(
++        const tiled_dequantize_state_t * state,
++        uint32_t start_tile, uint32_t end_tile) {
++    const size_t          tile_stride = htp_tensor_get_tile_padded_size(HTP_TYPE_IQ2_S);
++    const uint8_t *       tile        = state->src + (size_t) start_tile * tile_stride;
++    __fp16 * restrict     dst_ptr     = state->dst + (size_t) start_tile * HTP_MM_HMX_TILE_N_ELMS;
++    HVX_Vector v_d = Q6_V_vzero(), v_sgn = Q6_V_vzero();
++    if (start_tile < end_tile) v_sgn = iq2s_gather_issue(tile);
++    for (uint32_t t = start_tile; t < end_tile; t++) {
++        if (t == start_tile || (t & (IQ2XXS_TILES_PER_SB - 1)) == 0) {
++            v_d = iq2s_gather_d(tile - (size_t) (t & (IQ2XXS_TILES_PER_SB - 1)) * tile_stride);
++        }
++        HVX_Vector v_c[2], v_w[8], v_ls0, v_ls1;
++        iq2s_gather_wait(tile, v_c);
++        HVX_Vector cur_sgn = v_sgn;
++        if (t + 1 < end_tile) v_sgn = iq2s_gather_issue(tile + tile_stride);
++        iq2s_decode_expand(tile, v_c, cur_sgn, v_w, &v_ls0, &v_ls1);
++
++        HVX_Vector v_sc0 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(v_d, Q6_Vhf_equals_Vh(Q6_Vh_vpacke_VwVw(v_ls0, v_ls0))));
++        HVX_Vector v_sc1 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(v_d, Q6_Vhf_equals_Vh(Q6_Vh_vpacke_VwVw(v_ls1, v_ls1))));
++        HVX_Vector v_s0_dup = Q6_V_lo_W(Q6_W_vshuff_VVR(v_sc0, v_sc0, -2));
++        HVX_Vector v_s1_dup = Q6_V_lo_W(Q6_W_vshuff_VVR(v_sc1, v_sc1, -2));
++        #pragma unroll
++        for (int g = 0; g < 8; g++) {
++            HVX_Vector v_sc = (g < 4) ? v_s0_dup : v_s1_dup;
++            HVX_VectorPair vp16 = Q6_Wh_vunpack_Vb(v_w[g]);
++            HVX_VectorPair vp_k = Q6_W_vdeal_VVR(Q6_V_hi_W(vp16), Q6_V_lo_W(vp16), -4);
++            hvx_vmem(dst_ptr + (2 * g + 0) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_k)), v_sc));
++            hvx_vmem(dst_ptr + (2 * g + 1) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_k)), v_sc));
++        }
++        tile    += tile_stride;
++        dst_ptr += HTP_MM_HMX_TILE_N_ELMS;
++    }
++}
++
++static void dequantize_tiled_weight_to_fp16_task_iq3_xxs(
++        const tiled_dequantize_state_t * state,
++        uint32_t start_tile, uint32_t end_tile) {
++    const size_t          tile_stride = htp_tensor_get_tile_padded_size(HTP_TYPE_IQ3_XXS);
++    const uint8_t *       tile        = state->src + (size_t) start_tile * tile_stride;
++    __fp16 * restrict     dst_ptr     = state->dst + (size_t) start_tile * HTP_MM_HMX_TILE_N_ELMS;
++    HVX_Vector v_d = Q6_V_vzero(), v_sgn = Q6_V_vzero();
++    if (start_tile < end_tile) v_sgn = iq3xxs_gather_issue(tile);
++    for (uint32_t t = start_tile; t < end_tile; t++) {
++        if (t == start_tile || (t & (IQ2XXS_TILES_PER_SB - 1)) == 0) {
++            v_d = iq3xxs_gather_d(tile - (size_t) (t & (IQ2XXS_TILES_PER_SB - 1)) * tile_stride);
++        }
++        HVX_Vector v_c[4], v_w[8], v_ls;
++        iq3xxs_gather_wait(tile, v_c);
++        HVX_Vector cur_sgn = v_sgn;
++        if (t + 1 < end_tile) v_sgn = iq3xxs_gather_issue(tile + tile_stride);
++        iq3xxs_decode_expand(v_c, cur_sgn, v_w, &v_ls);
++
++        HVX_Vector v_ls_h  = Q6_Vhf_equals_Vh(Q6_Vh_vpacke_VwVw(v_ls, v_ls));
++        HVX_Vector v_sc    = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(v_d, v_ls_h));
++        HVX_Vector v_scale = Q6_V_lo_W(Q6_W_vshuff_VVR(v_sc, v_sc, -2));
++        #pragma unroll
++        for (int g = 0; g < 8; g++) {
++            HVX_VectorPair vp16 = Q6_Wh_vunpack_Vb(v_w[g]);
++            HVX_VectorPair vp_k = Q6_W_vdeal_VVR(Q6_V_hi_W(vp16), Q6_V_lo_W(vp16), -4);
++            hvx_vmem(dst_ptr + (2 * g + 0) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_k)), v_scale));
++            hvx_vmem(dst_ptr + (2 * g + 1) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_k)), v_scale));
++        }
++        tile    += tile_stride;
++        dst_ptr += HTP_MM_HMX_TILE_N_ELMS;
++    }
++}
++
+ static void dequantize_tiled_weight_to_fp16_task_iq2_xxs(
+         const tiled_dequantize_state_t *state,
+         uint32_t start_tile, uint32_t end_tile) {
+ 
+     const size_t          tile_stride = htp_tensor_get_tile_padded_size(HTP_TYPE_IQ2_XXS);
+     HVX_Vector            v_d         = Q6_V_vzero();
+-    const HVX_Vector      v_eighth    = Q6_Vh_vsplat_R(IQ2XXS_D_SCALE_F16);
+     const uint8_t * restrict tile     = state->src + (size_t) start_tile * tile_stride;
+     __fp16 * restrict        dst_ptr  = state->dst + (size_t) start_tile * HTP_MM_HMX_TILE_N_ELMS;
+ 
+@@ -660,11 +763,9 @@ static void dequantize_tiled_weight_to_fp16_task_iq2_xxs(
+             HVX_VectorPair vp16 = Q6_Wh_vunpack_Vb(v_w[g]);
+             HVX_VectorPair vp_k = Q6_W_vdeal_VVR(Q6_V_hi_W(vp16), Q6_V_lo_W(vp16), -4);
+ 
+-            // d / 8 is subnormal in fp16 for real weights, so apply the 1/8 after the multiply by d * ls
+-            HVX_Vector v_lo = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_k)), v_scale));
+-            HVX_Vector v_hi = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_k)), v_scale));
+-            hvx_vmem(dst_ptr + (2 * g + 0) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(v_lo, v_eighth));
+-            hvx_vmem(dst_ptr + (2 * g + 1) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(v_hi, v_eighth));
++            // 1/8 scale is folded at zero cycles into HMX hardware column scale (vtcm_scales = 0x3000)
++            hvx_vmem(dst_ptr + (2 * g + 0) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_k)), v_scale));
++            hvx_vmem(dst_ptr + (2 * g + 1) * 64) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_k)), v_scale));
+         }
+         tile    += tile_stride;
+         dst_ptr += HTP_MM_HMX_TILE_N_ELMS;
+diff --git a/ggml/src/ggml-hexagon/htp/htp-ops.h b/ggml/src/ggml-hexagon/htp/htp-ops.h
+index a02d0f296..af32f4154 100644
+--- a/ggml/src/ggml-hexagon/htp/htp-ops.h
++++ b/ggml/src/ggml-hexagon/htp/htp-ops.h
+@@ -30,6 +30,9 @@ enum htp_data_type {
+     HTP_TYPE_Q5_K   = 13,
+     HTP_TYPE_Q6_K   = 14,
+     HTP_TYPE_IQ2_XXS = 16,
++    HTP_TYPE_IQ2_XS  = 17,
++    HTP_TYPE_IQ3_XXS = 18,
++    HTP_TYPE_IQ2_S   = 22,
+     HTP_TYPE_IQ4_NL = 20,
+     HTP_TYPE_IQ4_XS = 23,
+     HTP_TYPE_I32    = 26,
+diff --git a/ggml/src/ggml-hexagon/htp/htp-tensor.h b/ggml/src/ggml-hexagon/htp/htp-tensor.h
+index 43e3decf0..6e34e5168 100644
+--- a/ggml/src/ggml-hexagon/htp/htp-tensor.h
++++ b/ggml/src/ggml-hexagon/htp/htp-tensor.h
+@@ -34,6 +34,45 @@
+ #define HTP_IQ2XXS_GRID_REGION          (HTP_IQ2XXS_GRID_COPIES * HTP_IQ2XXS_GRID_STRIDE)
+ #define HTP_IQ2XXS_GRID_OFF             (HTP_IQ2XXS_NIBBLE_BYTES + HTP_IQ2XXS_LANE_OFF_BYTES)
+ #define HTP_IQ2XXS_LUT_BYTES            ((HTP_IQ2XXS_GRID_OFF + HTP_IQ2XXS_GRID_REGION + 127) & ~127)
++// IQ2_XS: 32 rows x (8B qs + 1B scales) + 8B d_slice = 296 B, 256 B vgather scratch
++#define HTP_TENSOR_TILE_SIZE_IQ2_XS     296
++#define HTP_TENSOR_TILE_SCRATCH_IQ2_XS  256
++#define HTP_IQ2XS_NIBBLE_BYTES          128
++#define HTP_IQ2XS_GRID_BYTES            1024
++#define HTP_IQ2XS_TABLE_BYTES           (HTP_IQ2XS_NIBBLE_BYTES + HTP_IQ2XS_GRID_BYTES)
++#define HTP_IQ2XS_LANE_OFF_BYTES        128
++#define HTP_IQ2XS_GRID_COPIES           16
++#define HTP_IQ2XS_GRID_SKEW             4
++#define HTP_IQ2XS_GRID_STRIDE           (HTP_IQ2XS_GRID_BYTES + HTP_IQ2XS_GRID_SKEW)
++#define HTP_IQ2XS_GRID_REGION           (HTP_IQ2XS_GRID_COPIES * HTP_IQ2XS_GRID_STRIDE)
++#define HTP_IQ2XS_GRID_OFF              (HTP_IQ2XS_NIBBLE_BYTES + HTP_IQ2XS_LANE_OFF_BYTES)
++#define HTP_IQ2XS_LUT_BYTES             ((HTP_IQ2XS_GRID_OFF + HTP_IQ2XS_GRID_REGION + 127) & ~127)
++// IQ2_S: 32 rows x (4B qs_lo + 4B signs + 1B qh + 1B scales) + 8B d_slice = 328 B, 256 B vgather scratch
++#define HTP_TENSOR_TILE_SIZE_IQ2_S      328
++#define HTP_TENSOR_TILE_SCRATCH_IQ2_S   256
++#define HTP_IQ2S_NIBBLE_BYTES           128
++#define HTP_IQ2S_GRID_BYTES             2048
++#define HTP_IQ2S_TABLE_BYTES            (HTP_IQ2S_NIBBLE_BYTES + HTP_IQ2S_GRID_BYTES)
++#define HTP_IQ2S_LANE_OFF_BYTES         128
++#define HTP_IQ2S_GRID_COPIES            8
++#define HTP_IQ2S_GRID_SKEW              4
++#define HTP_IQ2S_GRID_STRIDE            (HTP_IQ2S_GRID_BYTES + HTP_IQ2S_GRID_SKEW)
++#define HTP_IQ2S_GRID_REGION            (HTP_IQ2S_GRID_COPIES * HTP_IQ2S_GRID_STRIDE)
++#define HTP_IQ2S_GRID_OFF               (HTP_IQ2S_NIBBLE_BYTES + HTP_IQ2S_LANE_OFF_BYTES)
++#define HTP_IQ2S_LUT_BYTES              ((HTP_IQ2S_GRID_OFF + HTP_IQ2S_GRID_REGION + 127) & ~127)
++// IQ3_XXS: 32 rows x (8B qs + 4B aux32) + 8B d_slice = 392 B, 512 B vgather scratch
++#define HTP_TENSOR_TILE_SIZE_IQ3_XXS    392
++#define HTP_TENSOR_TILE_SCRATCH_IQ3_XXS 512
++#define HTP_IQ3XXS_NIBBLE_BYTES         128
++#define HTP_IQ3XXS_GRID_BYTES           512
++#define HTP_IQ3XXS_TABLE_BYTES          (HTP_IQ3XXS_NIBBLE_BYTES + HTP_IQ3XXS_GRID_BYTES)
++#define HTP_IQ3XXS_LANE_OFF_BYTES       128
++#define HTP_IQ3XXS_GRID_COPIES          16
++#define HTP_IQ3XXS_GRID_SKEW            4
++#define HTP_IQ3XXS_GRID_STRIDE          (HTP_IQ3XXS_GRID_BYTES + HTP_IQ3XXS_GRID_SKEW)
++#define HTP_IQ3XXS_GRID_REGION          (HTP_IQ3XXS_GRID_COPIES * HTP_IQ3XXS_GRID_STRIDE)
++#define HTP_IQ3XXS_GRID_OFF             (HTP_IQ3XXS_NIBBLE_BYTES + HTP_IQ3XXS_LANE_OFF_BYTES)
++#define HTP_IQ3XXS_LUT_BYTES            ((HTP_IQ3XXS_GRID_OFF + HTP_IQ3XXS_GRID_REGION + 127) & ~127)
+ #define HTP_TENSOR_TILE_SIZE_Q4_K   640
+ #define HTP_TENSOR_TILE_SIZE_Q5_K   768
+ #define HTP_TENSOR_TILE_SIZE_Q6_K   896
+@@ -124,6 +163,9 @@ static inline uint32_t htp_tensor_get_tile_size(int type) {
+         case HTP_TYPE_MXFP4:  return HTP_TENSOR_TILE_SIZE_MXFP4;
+         case HTP_TYPE_NVFP4:  return HTP_TENSOR_TILE_SIZE_NVFP4;
+         case HTP_TYPE_IQ2_XXS: return HTP_TENSOR_TILE_SIZE_IQ2_XXS;
++        case HTP_TYPE_IQ2_XS:  return HTP_TENSOR_TILE_SIZE_IQ2_XS;
++        case HTP_TYPE_IQ2_S:   return HTP_TENSOR_TILE_SIZE_IQ2_S;
++        case HTP_TYPE_IQ3_XXS: return HTP_TENSOR_TILE_SIZE_IQ3_XXS;
+         case HTP_TYPE_F16:     return HTP_TENSOR_TILE_SIZE_F16;
+         case HTP_TYPE_F8_E4M3: return HTP_TENSOR_TILE_SIZE_F8_E4M3;
+         default:               return 0;
+@@ -140,7 +182,7 @@ static inline uint32_t htp_tensor_get_tile_k(int type) {
+ 
+ static inline uint32_t htp_tensor_get_tile_padded_size(int type) {
+     // IQ2_XXS: the last 256 B of the padded tile are the vgather scratch of its vec-dot
+-    const uint32_t scratch = (type == HTP_TYPE_IQ2_XXS) ? HTP_TENSOR_TILE_SCRATCH_IQ2_XXS : 0u;
++    const uint32_t scratch = (type == HTP_TYPE_IQ2_XXS) ? HTP_TENSOR_TILE_SCRATCH_IQ2_XXS : (type == HTP_TYPE_IQ2_XS) ? HTP_TENSOR_TILE_SCRATCH_IQ2_XS : (type == HTP_TYPE_IQ2_S) ? HTP_TENSOR_TILE_SCRATCH_IQ2_S : (type == HTP_TYPE_IQ3_XXS) ? HTP_TENSOR_TILE_SCRATCH_IQ3_XXS : 0u;
+     return (htp_tensor_get_tile_size(type) + scratch + 127u) & ~127u;
+ }
+ 
+@@ -163,6 +205,9 @@ static inline uint32_t htp_tensor_get_row_size(int type, uint32_t ne00) {
+         case HTP_TYPE_MXFP4:  return (ne00 / 32) * 17;
+         case HTP_TYPE_NVFP4:  return (ne00 / 64) * 36;
+         case HTP_TYPE_IQ2_XXS: return (ne00 / 256) * 66;
++        case HTP_TYPE_IQ2_XS:  return (ne00 / 256) * 74;
++        case HTP_TYPE_IQ2_S:   return (ne00 / 256) * 82;
++        case HTP_TYPE_IQ3_XXS: return (ne00 / 256) * 98;
+         case HTP_TYPE_Q2_K:   return (ne00 / 256) * 84;
+         case HTP_TYPE_Q2_0:   return (ne00 / 64) * 18;
+         case HTP_TYPE_Q3_K:   return (ne00 / 256) * 110;
+diff --git a/ggml/src/ggml-hexagon/htp/hvx-mm-kernels-tiled.h b/ggml/src/ggml-hexagon/htp/hvx-mm-kernels-tiled.h
+index d9da2768e..b3194db46 100644
+--- a/ggml/src/ggml-hexagon/htp/hvx-mm-kernels-tiled.h
++++ b/ggml/src/ggml-hexagon/htp/hvx-mm-kernels-tiled.h
+@@ -1972,6 +1972,202 @@ static void tiled_vec_dot_iq2xxs_32x2(const uint32_t n, void * restrict s0, void
+     store_row(s1, valid_rows, v_sum_float_c1, sz1);
+ }
+ 
++
++static inline HVX_Vector iq2xs_load_d(const uint8_t * restrict sb) {
++    return hvx_vec_mul_f32_f32(Q6_V_lo_W(hvx_vec_f16_to_f32(iq2xs_gather_d(sb))), hvx_vec_splat_f32(IQ2XXS_D_SCALE));
++}
++static void tiled_vec_dot_iq2xs_32x1(const uint32_t n, void * restrict s, const void * restrict vx, const void * restrict vy, uint32_t valid_rows, const void * restrict sz, hvx_tiled_store_row_fn_t store_row) {
++    const uint8_t * restrict tile_ptr = vx;
++    const uint8_t * restrict y_q = vy;
++    const uint32_t padded = htp_tensor_get_tile_padded_size(HTP_TYPE_IQ2_XS);
++    HVX_Vector v_sum_float = Q6_V_vzero();
++    uint32_t n_k_tiles = n / 32;
++    HVX_Vector v_s01, v_s23;
++    iq2xs_gather_issue(tile_ptr, &v_s01, &v_s23);
++    for (uint32_t kb = 0; kb < n_k_tiles; kb += IQ2XXS_TILES_PER_SB) {
++        HVX_Vector v_d = iq2xs_load_d(tile_ptr + kb * padded);
++        for (uint32_t kt = kb; kt < kb + IQ2XXS_TILES_PER_SB; kt++) {
++            const HVX_Vector * restrict v_act = (const HVX_Vector *) (y_q + kt * 1152);
++            HVX_Vector v_c[2], v_w[8], v_ls0, v_ls1;
++            iq2xs_gather_wait(tile_ptr + kt * padded, v_c);
++            HVX_Vector cur_s01 = v_s01, cur_s23 = v_s23;
++            if (kt + 1 < n_k_tiles) iq2xs_gather_issue(tile_ptr + (kt + 1) * padded, &v_s01, &v_s23);
++            iq2xs_decode_expand(tile_ptr + kt * padded, v_c, cur_s01, cur_s23, v_w, &v_ls0, &v_ls1);
++            HVX_Vector v_sum0 = Q6_V_vzero(), v_sum1 = Q6_V_vzero();
++            #pragma unroll
++            for (int g = 0; g < 4; g++) v_sum0 = Q6_Vw_vrmpyacc_VwVbVb(v_sum0, v_w[g],     v_act[g]);
++            #pragma unroll
++            for (int g = 0; g < 4; g++) v_sum1 = Q6_Vw_vrmpyacc_VwVbVb(v_sum1, v_w[g + 4], v_act[g + 4]);
++            HVX_Vector v_da = hvx_vec_mul_f32_f32(v_d, Q6_V_lo_W(hvx_vec_f16_to_f32(v_act[8])));
++            HVX_Vector v_t  = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(v_sum0), Q6_Vsf_equals_Vw(v_ls0)),
++                                                  hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(v_sum1), Q6_Vsf_equals_Vw(v_ls1)));
++            v_sum_float = hvx_vec_add_f32_f32(v_sum_float, hvx_vec_mul_f32_f32(v_t, v_da));
++        }
++    }
++    store_row(s, valid_rows, v_sum_float, sz);
++}
++static void tiled_vec_dot_iq2xs_32x2(const uint32_t n, void * restrict s0, void * restrict s1, const void * restrict vx, const void * restrict vy0, const void * restrict vy1, uint32_t valid_rows, const void * restrict sz0, const void * restrict sz1, hvx_tiled_store_row_fn_t store_row) {
++    const uint8_t * restrict tile_ptr = vx;
++    const uint8_t * restrict y0_q = vy0;
++    const uint8_t * restrict y1_q = vy1;
++    const uint32_t padded = htp_tensor_get_tile_padded_size(HTP_TYPE_IQ2_XS);
++    HVX_Vector v_sum_c0 = Q6_V_vzero(), v_sum_c1 = Q6_V_vzero();
++    uint32_t n_k_tiles = n / 32;
++    HVX_Vector v_s01, v_s23;
++    iq2xs_gather_issue(tile_ptr, &v_s01, &v_s23);
++    for (uint32_t kb = 0; kb < n_k_tiles; kb += IQ2XXS_TILES_PER_SB) {
++        HVX_Vector v_d = iq2xs_load_d(tile_ptr + kb * padded);
++        for (uint32_t kt = kb; kt < kb + IQ2XXS_TILES_PER_SB; kt++) {
++            const HVX_Vector * restrict v_a0 = (const HVX_Vector *) (y0_q + kt * 1152);
++            const HVX_Vector * restrict v_a1 = (const HVX_Vector *) (y1_q + kt * 1152);
++            HVX_Vector v_c[2], v_w[8], v_ls0, v_ls1;
++            iq2xs_gather_wait(tile_ptr + kt * padded, v_c);
++            HVX_Vector cur_s01 = v_s01, cur_s23 = v_s23;
++            if (kt + 1 < n_k_tiles) iq2xs_gather_issue(tile_ptr + (kt + 1) * padded, &v_s01, &v_s23);
++            iq2xs_decode_expand(tile_ptr + kt * padded, v_c, cur_s01, cur_s23, v_w, &v_ls0, &v_ls1);
++            HVX_Vector s00 = Q6_V_vzero(), s01 = Q6_V_vzero(), s10 = Q6_V_vzero(), s11 = Q6_V_vzero();
++            #pragma unroll
++            for (int g = 0; g < 4; g++) { s00 = Q6_Vw_vrmpyacc_VwVbVb(s00, v_w[g], v_a0[g]); s10 = Q6_Vw_vrmpyacc_VwVbVb(s10, v_w[g], v_a1[g]); }
++            #pragma unroll
++            for (int g = 0; g < 4; g++) { s01 = Q6_Vw_vrmpyacc_VwVbVb(s01, v_w[g+4], v_a0[g+4]); s11 = Q6_Vw_vrmpyacc_VwVbVb(s11, v_w[g+4], v_a1[g+4]); }
++            HVX_Vector ls0f = Q6_Vsf_equals_Vw(v_ls0), ls1f = Q6_Vsf_equals_Vw(v_ls1);
++            HVX_Vector da0 = hvx_vec_mul_f32_f32(v_d, Q6_V_lo_W(hvx_vec_f16_to_f32(v_a0[8])));
++            HVX_Vector da1 = hvx_vec_mul_f32_f32(v_d, Q6_V_lo_W(hvx_vec_f16_to_f32(v_a1[8])));
++            v_sum_c0 = hvx_vec_add_f32_f32(v_sum_c0, hvx_vec_mul_f32_f32(hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(s00), ls0f), hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(s01), ls1f)), da0));
++            v_sum_c1 = hvx_vec_add_f32_f32(v_sum_c1, hvx_vec_mul_f32_f32(hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(s10), ls0f), hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(s11), ls1f)), da1));
++        }
++    }
++    store_row(s0, valid_rows, v_sum_c0, sz0);
++    store_row(s1, valid_rows, v_sum_c1, sz1);
++}
++
++static inline HVX_Vector iq2s_load_d(const uint8_t * restrict sb) {
++    return hvx_vec_mul_f32_f32(Q6_V_lo_W(hvx_vec_f16_to_f32(iq2s_gather_d(sb))), hvx_vec_splat_f32(IQ2XXS_D_SCALE));
++}
++static void tiled_vec_dot_iq2s_32x1(const uint32_t n, void * restrict s, const void * restrict vx, const void * restrict vy, uint32_t valid_rows, const void * restrict sz, hvx_tiled_store_row_fn_t store_row) {
++    const uint8_t * restrict tile_ptr = vx;
++    const uint8_t * restrict y_q = vy;
++    const uint32_t padded = htp_tensor_get_tile_padded_size(HTP_TYPE_IQ2_S);
++    HVX_Vector v_sum_float = Q6_V_vzero();
++    uint32_t n_k_tiles = n / 32;
++    HVX_Vector v_signs = iq2s_gather_issue(tile_ptr);
++    for (uint32_t kb = 0; kb < n_k_tiles; kb += IQ2XXS_TILES_PER_SB) {
++        HVX_Vector v_d = iq2s_load_d(tile_ptr + kb * padded);
++        for (uint32_t kt = kb; kt < kb + IQ2XXS_TILES_PER_SB; kt++) {
++            const HVX_Vector * restrict v_act = (const HVX_Vector *) (y_q + kt * 1152);
++            HVX_Vector v_c[2], v_w[8], v_ls0, v_ls1;
++            iq2s_gather_wait(tile_ptr + kt * padded, v_c);
++            HVX_Vector cur_sgn = v_signs;
++            if (kt + 1 < n_k_tiles) v_signs = iq2s_gather_issue(tile_ptr + (kt + 1) * padded);
++            iq2s_decode_expand(tile_ptr + kt * padded, v_c, cur_sgn, v_w, &v_ls0, &v_ls1);
++            HVX_Vector v_sum0 = Q6_V_vzero(), v_sum1 = Q6_V_vzero();
++            #pragma unroll
++            for (int g = 0; g < 4; g++) v_sum0 = Q6_Vw_vrmpyacc_VwVbVb(v_sum0, v_w[g],     v_act[g]);
++            #pragma unroll
++            for (int g = 0; g < 4; g++) v_sum1 = Q6_Vw_vrmpyacc_VwVbVb(v_sum1, v_w[g + 4], v_act[g + 4]);
++            HVX_Vector v_da = hvx_vec_mul_f32_f32(v_d, Q6_V_lo_W(hvx_vec_f16_to_f32(v_act[8])));
++            HVX_Vector v_t  = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(v_sum0), Q6_Vsf_equals_Vw(v_ls0)),
++                                                  hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(v_sum1), Q6_Vsf_equals_Vw(v_ls1)));
++            v_sum_float = hvx_vec_add_f32_f32(v_sum_float, hvx_vec_mul_f32_f32(v_t, v_da));
++        }
++    }
++    store_row(s, valid_rows, v_sum_float, sz);
++}
++static void tiled_vec_dot_iq2s_32x2(const uint32_t n, void * restrict s0, void * restrict s1, const void * restrict vx, const void * restrict vy0, const void * restrict vy1, uint32_t valid_rows, const void * restrict sz0, const void * restrict sz1, hvx_tiled_store_row_fn_t store_row) {
++    const uint8_t * restrict tile_ptr = vx;
++    const uint8_t * restrict y0_q = vy0;
++    const uint8_t * restrict y1_q = vy1;
++    const uint32_t padded = htp_tensor_get_tile_padded_size(HTP_TYPE_IQ2_S);
++    HVX_Vector v_sum_c0 = Q6_V_vzero(), v_sum_c1 = Q6_V_vzero();
++    uint32_t n_k_tiles = n / 32;
++    HVX_Vector v_signs = iq2s_gather_issue(tile_ptr);
++    for (uint32_t kb = 0; kb < n_k_tiles; kb += IQ2XXS_TILES_PER_SB) {
++        HVX_Vector v_d = iq2s_load_d(tile_ptr + kb * padded);
++        for (uint32_t kt = kb; kt < kb + IQ2XXS_TILES_PER_SB; kt++) {
++            const HVX_Vector * restrict v_a0 = (const HVX_Vector *) (y0_q + kt * 1152);
++            const HVX_Vector * restrict v_a1 = (const HVX_Vector *) (y1_q + kt * 1152);
++            HVX_Vector v_c[2], v_w[8], v_ls0, v_ls1;
++            iq2s_gather_wait(tile_ptr + kt * padded, v_c);
++            HVX_Vector cur_sgn = v_signs;
++            if (kt + 1 < n_k_tiles) v_signs = iq2s_gather_issue(tile_ptr + (kt + 1) * padded);
++            iq2s_decode_expand(tile_ptr + kt * padded, v_c, cur_sgn, v_w, &v_ls0, &v_ls1);
++            HVX_Vector s00 = Q6_V_vzero(), s01 = Q6_V_vzero(), s10 = Q6_V_vzero(), s11 = Q6_V_vzero();
++            #pragma unroll
++            for (int g = 0; g < 4; g++) { s00 = Q6_Vw_vrmpyacc_VwVbVb(s00, v_w[g], v_a0[g]); s10 = Q6_Vw_vrmpyacc_VwVbVb(s10, v_w[g], v_a1[g]); }
++            #pragma unroll
++            for (int g = 0; g < 4; g++) { s01 = Q6_Vw_vrmpyacc_VwVbVb(s01, v_w[g+4], v_a0[g+4]); s11 = Q6_Vw_vrmpyacc_VwVbVb(s11, v_w[g+4], v_a1[g+4]); }
++            HVX_Vector ls0f = Q6_Vsf_equals_Vw(v_ls0), ls1f = Q6_Vsf_equals_Vw(v_ls1);
++            HVX_Vector da0 = hvx_vec_mul_f32_f32(v_d, Q6_V_lo_W(hvx_vec_f16_to_f32(v_a0[8])));
++            HVX_Vector da1 = hvx_vec_mul_f32_f32(v_d, Q6_V_lo_W(hvx_vec_f16_to_f32(v_a1[8])));
++            v_sum_c0 = hvx_vec_add_f32_f32(v_sum_c0, hvx_vec_mul_f32_f32(hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(s00), ls0f), hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(s01), ls1f)), da0));
++            v_sum_c1 = hvx_vec_add_f32_f32(v_sum_c1, hvx_vec_mul_f32_f32(hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(s10), ls0f), hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(s11), ls1f)), da1));
++        }
++    }
++    store_row(s0, valid_rows, v_sum_c0, sz0);
++    store_row(s1, valid_rows, v_sum_c1, sz1);
++}
++
++static inline HVX_Vector iq3xxs_load_d(const uint8_t * restrict sb) {
++    return hvx_vec_mul_f32_f32(Q6_V_lo_W(hvx_vec_f16_to_f32(iq3xxs_gather_d(sb))), hvx_vec_splat_f32(IQ3XXS_D_SCALE));
++}
++static void tiled_vec_dot_iq3xxs_32x1(const uint32_t n, void * restrict s, const void * restrict vx, const void * restrict vy, uint32_t valid_rows, const void * restrict sz, hvx_tiled_store_row_fn_t store_row) {
++    const uint8_t * restrict tile_ptr = vx;
++    const uint8_t * restrict y_q = vy;
++    const uint32_t padded = htp_tensor_get_tile_padded_size(HTP_TYPE_IQ3_XXS);
++    HVX_Vector v_sum_float = Q6_V_vzero();
++    uint32_t n_k_tiles = n / 32;
++    HVX_Vector v_sgn = iq3xxs_gather_issue(tile_ptr);
++    for (uint32_t kb = 0; kb < n_k_tiles; kb += IQ2XXS_TILES_PER_SB) {
++        HVX_Vector v_d = iq3xxs_load_d(tile_ptr + kb * padded);
++        for (uint32_t kt = kb; kt < kb + IQ2XXS_TILES_PER_SB; kt++) {
++            const HVX_Vector * restrict v_act = (const HVX_Vector *) (y_q + kt * 1152);
++            HVX_Vector v_c[4], v_w[8], v_ls;
++            iq3xxs_gather_wait(tile_ptr + kt * padded, v_c);
++            HVX_Vector cur_sgn = v_sgn;
++            if (kt + 1 < n_k_tiles) v_sgn = iq3xxs_gather_issue(tile_ptr + (kt + 1) * padded);
++            iq3xxs_decode_expand(v_c, cur_sgn, v_w, &v_ls);
++            HVX_Vector v_sum = Q6_V_vzero();
++            #pragma unroll
++            for (int g = 0; g < 8; g++) v_sum = Q6_Vw_vrmpyacc_VwVbVb(v_sum, v_w[g], v_act[g]);
++            HVX_Vector v_da = hvx_vec_mul_f32_f32(v_d, Q6_V_lo_W(hvx_vec_f16_to_f32(v_act[8])));
++            HVX_Vector v_t  = hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(v_sum), Q6_Vsf_equals_Vw(v_ls));
++            v_sum_float = hvx_vec_add_f32_f32(v_sum_float, hvx_vec_mul_f32_f32(v_t, v_da));
++        }
++    }
++    store_row(s, valid_rows, v_sum_float, sz);
++}
++static void tiled_vec_dot_iq3xxs_32x2(const uint32_t n, void * restrict s0, void * restrict s1, const void * restrict vx, const void * restrict vy0, const void * restrict vy1, uint32_t valid_rows, const void * restrict sz0, const void * restrict sz1, hvx_tiled_store_row_fn_t store_row) {
++    const uint8_t * restrict tile_ptr = vx;
++    const uint8_t * restrict y0_q = vy0;
++    const uint8_t * restrict y1_q = vy1;
++    const uint32_t padded = htp_tensor_get_tile_padded_size(HTP_TYPE_IQ3_XXS);
++    HVX_Vector v_sum_c0 = Q6_V_vzero(), v_sum_c1 = Q6_V_vzero();
++    uint32_t n_k_tiles = n / 32;
++    HVX_Vector v_sgn = iq3xxs_gather_issue(tile_ptr);
++    for (uint32_t kb = 0; kb < n_k_tiles; kb += IQ2XXS_TILES_PER_SB) {
++        HVX_Vector v_d = iq3xxs_load_d(tile_ptr + kb * padded);
++        for (uint32_t kt = kb; kt < kb + IQ2XXS_TILES_PER_SB; kt++) {
++            const HVX_Vector * restrict v_a0 = (const HVX_Vector *) (y0_q + kt * 1152);
++            const HVX_Vector * restrict v_a1 = (const HVX_Vector *) (y1_q + kt * 1152);
++            HVX_Vector v_c[4], v_w[8], v_ls;
++            iq3xxs_gather_wait(tile_ptr + kt * padded, v_c);
++            HVX_Vector cur_sgn = v_sgn;
++            if (kt + 1 < n_k_tiles) v_sgn = iq3xxs_gather_issue(tile_ptr + (kt + 1) * padded);
++            iq3xxs_decode_expand(v_c, cur_sgn, v_w, &v_ls);
++            HVX_Vector s0v = Q6_V_vzero(), s1v = Q6_V_vzero();
++            #pragma unroll
++            for (int g = 0; g < 8; g++) { s0v = Q6_Vw_vrmpyacc_VwVbVb(s0v, v_w[g], v_a0[g]); s1v = Q6_Vw_vrmpyacc_VwVbVb(s1v, v_w[g], v_a1[g]); }
++            HVX_Vector lsf = Q6_Vsf_equals_Vw(v_ls);
++            HVX_Vector da0 = hvx_vec_mul_f32_f32(v_d, Q6_V_lo_W(hvx_vec_f16_to_f32(v_a0[8])));
++            HVX_Vector da1 = hvx_vec_mul_f32_f32(v_d, Q6_V_lo_W(hvx_vec_f16_to_f32(v_a1[8])));
++            v_sum_c0 = hvx_vec_add_f32_f32(v_sum_c0, hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(s0v), lsf), da0));
++            v_sum_c1 = hvx_vec_add_f32_f32(v_sum_c1, hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(s1v), lsf), da1));
++        }
++    }
++    store_row(s0, valid_rows, v_sum_c0, sz0);
++    store_row(s1, valid_rows, v_sum_c1, sz1);
++}
++
+ static void tiled_vec_dot_mxfp4_32x1(const uint32_t n, void * restrict s, const void * restrict vx, const void * restrict vy, uint32_t valid_rows, const void * restrict sz, hvx_tiled_store_row_fn_t store_row) {
+     const uint8_t * restrict tile_ptr = vx;
+     const uint8_t * restrict y_q = vy;
+diff --git a/ggml/src/ggml-hexagon/htp/iq-extra-tables.h b/ggml/src/ggml-hexagon/htp/iq-extra-tables.h
+new file mode 100644
+index 000000000..db452c072
+--- /dev/null
++++ b/ggml/src/ggml-hexagon/htp/iq-extra-tables.h
+@@ -0,0 +1,265 @@
++#ifndef HTP_IQ_EXTRA_TABLES_H
++#define HTP_IQ_EXTRA_TABLES_H
++
++// Auto-generated bit-exact lookup tables for IQ2_XS, IQ2_S, and IQ3_XXS on Hexagon HVX
++#include <stdint.h>
++#include "htp-tensor.h"
++
++static const uint8_t __attribute__((aligned(128))) htp_iq2xs_lut[HTP_IQ2XS_TABLE_BYTES] = {
++    0x08, 0x08, 0x00, 0x00, 0x19, 0x08, 0x00, 0x00, 0x2b, 0x08, 0x00, 0x00, 0x2b, 0x08, 0x00, 0x00,
++    0x08, 0x19, 0x00, 0x00, 0x19, 0x19, 0x00, 0x00, 0x2b, 0x19, 0x00, 0x00, 0x2b, 0x19, 0x00, 0x00,
++    0x08, 0x2b, 0x00, 0x00, 0x19, 0x2b, 0x00, 0x00, 0x2b, 0x2b, 0x00, 0x00, 0x2b, 0x2b, 0x00, 0x00,
++    0x08, 0x2b, 0x00, 0x00, 0x19, 0x2b, 0x00, 0x00, 0x2b, 0x2b, 0x00, 0x00, 0x2b, 0x2b, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x02, 0x00, 0x05, 0x00, 0x08, 0x00, 0x0a, 0x00, 0x11, 0x00, 0x14, 0x00, 0x16, 0x00,
++    0x19, 0x00, 0x20, 0x00, 0x22, 0x00, 0x25, 0x00, 0x28, 0x00, 0x41, 0x00, 0x44, 0x00, 0x46, 0x00,
++    0x49, 0x00, 0x50, 0x00, 0x52, 0x00, 0x55, 0x00, 0x58, 0x00, 0x61, 0x00, 0x64, 0x00, 0x80, 0x00,
++    0x82, 0x00, 0x85, 0x00, 0x88, 0x00, 0x91, 0x00, 0x94, 0x00, 0x99, 0x00, 0xa0, 0x00, 0x01, 0x01,
++    0x04, 0x01, 0x06, 0x01, 0x09, 0x01, 0x10, 0x01, 0x12, 0x01, 0x15, 0x01, 0x18, 0x01, 0x1a, 0x01,
++    0x21, 0x01, 0x24, 0x01, 0x40, 0x01, 0x42, 0x01, 0x45, 0x01, 0x48, 0x01, 0x51, 0x01, 0x54, 0x01,
++    0x60, 0x01, 0x68, 0x01, 0x81, 0x01, 0x84, 0x01, 0x90, 0x01, 0x00, 0x02, 0x02, 0x02, 0x05, 0x02,
++    0x08, 0x02, 0x11, 0x02, 0x14, 0x02, 0x20, 0x02, 0x41, 0x02, 0x44, 0x02, 0x50, 0x02, 0x55, 0x02,
++    0x80, 0x02, 0x8a, 0x02, 0x01, 0x04, 0x04, 0x04, 0x06, 0x04, 0x09, 0x04, 0x10, 0x04, 0x12, 0x04,
++    0x15, 0x04, 0x18, 0x04, 0x21, 0x04, 0x24, 0x04, 0x40, 0x04, 0x42, 0x04, 0x45, 0x04, 0x48, 0x04,
++    0x51, 0x04, 0x54, 0x04, 0x56, 0x04, 0x60, 0x04, 0x81, 0x04, 0x84, 0x04, 0x90, 0x04, 0x00, 0x05,
++    0x02, 0x05, 0x05, 0x05, 0x08, 0x05, 0x11, 0x05, 0x14, 0x05, 0x20, 0x05, 0x41, 0x05, 0x44, 0x05,
++    0x50, 0x05, 0x61, 0x05, 0x80, 0x05, 0x01, 0x06, 0x04, 0x06, 0x10, 0x06, 0x26, 0x06, 0x40, 0x06,
++    0x42, 0x06, 0x84, 0x06, 0x00, 0x08, 0x02, 0x08, 0x05, 0x08, 0x08, 0x08, 0x0a, 0x08, 0x11, 0x08,
++    0x14, 0x08, 0x20, 0x08, 0x25, 0x08, 0x41, 0x08, 0x44, 0x08, 0x50, 0x08, 0x58, 0x08, 0x80, 0x08,
++    0xa0, 0x08, 0xaa, 0x08, 0x01, 0x09, 0x04, 0x09, 0x10, 0x09, 0x40, 0x09, 0x81, 0x09, 0x89, 0x09,
++    0x00, 0x0a, 0x20, 0x0a, 0x28, 0x0a, 0x96, 0x0a, 0xa0, 0x0a, 0x01, 0x10, 0x04, 0x10, 0x06, 0x10,
++    0x09, 0x10, 0x10, 0x10, 0x12, 0x10, 0x15, 0x10, 0x18, 0x10, 0x21, 0x10, 0x24, 0x10, 0x40, 0x10,
++    0x42, 0x10, 0x45, 0x10, 0x48, 0x10, 0x51, 0x10, 0x54, 0x10, 0x60, 0x10, 0x6a, 0x10, 0x81, 0x10,
++    0x84, 0x10, 0x90, 0x10, 0x00, 0x11, 0x02, 0x11, 0x05, 0x11, 0x08, 0x11, 0x11, 0x11, 0x14, 0x11,
++    0x20, 0x11, 0x41, 0x11, 0x44, 0x11, 0x50, 0x11, 0x80, 0x11, 0x94, 0x11, 0x96, 0x11, 0x01, 0x12,
++    0x04, 0x12, 0x06, 0x12, 0x10, 0x12, 0x40, 0x12, 0x60, 0x12, 0x00, 0x14, 0x02, 0x14, 0x05, 0x14,
++    0x08, 0x14, 0x11, 0x14, 0x14, 0x14, 0x20, 0x14, 0x41, 0x14, 0x44, 0x14, 0x49, 0x14, 0x50, 0x14,
++    0x64, 0x14, 0x80, 0x14, 0x01, 0x15, 0x04, 0x15, 0x10, 0x15, 0x40, 0x15, 0x00, 0x16, 0x14, 0x16,
++    0x49, 0x16, 0x01, 0x18, 0x04, 0x18, 0x10, 0x18, 0x12, 0x18, 0x40, 0x18, 0x54, 0x18, 0x86, 0x18,
++    0x00, 0x19, 0x05, 0x19, 0x66, 0x19, 0x51, 0x1a, 0xa9, 0x1a, 0x00, 0x20, 0x02, 0x20, 0x05, 0x20,
++    0x08, 0x20, 0x0a, 0x20, 0x11, 0x20, 0x14, 0x20, 0x20, 0x20, 0x41, 0x20, 0x44, 0x20, 0x50, 0x20,
++    0x80, 0x20, 0xa0, 0x20, 0x01, 0x21, 0x04, 0x21, 0x10, 0x21, 0x40, 0x21, 0x48, 0x21, 0x65, 0x21,
++    0x00, 0x22, 0x22, 0x22, 0x80, 0x22, 0xa8, 0x22, 0x01, 0x24, 0x04, 0x24, 0x10, 0x24, 0x29, 0x24,
++    0x40, 0x24, 0x00, 0x25, 0x41, 0x25, 0x52, 0x25, 0x99, 0x25, 0x01, 0x26, 0x1a, 0x26, 0xa6, 0x26,
++    0x00, 0x28, 0x08, 0x28, 0x0a, 0x28, 0x20, 0x28, 0x55, 0x28, 0x88, 0x28, 0xa2, 0x28, 0x68, 0x29,
++    0x90, 0x29, 0x08, 0x2a, 0x20, 0x2a, 0x82, 0x2a, 0x88, 0x2a, 0x8a, 0x2a, 0x01, 0x40, 0x04, 0x40,
++    0x06, 0x40, 0x09, 0x40, 0x10, 0x40, 0x12, 0x40, 0x15, 0x40, 0x18, 0x40, 0x21, 0x40, 0x24, 0x40,
++    0x40, 0x40, 0x42, 0x40, 0x45, 0x40, 0x48, 0x40, 0x4a, 0x40, 0x51, 0x40, 0x54, 0x40, 0x60, 0x40,
++    0x65, 0x40, 0x81, 0x40, 0x84, 0x40, 0x90, 0x40, 0x00, 0x41, 0x02, 0x41, 0x05, 0x41, 0x08, 0x41,
++    0x11, 0x41, 0x14, 0x41, 0x20, 0x41, 0x41, 0x41, 0x44, 0x41, 0x50, 0x41, 0x80, 0x41, 0x85, 0x41,
++    0xa2, 0x41, 0x01, 0x42, 0x04, 0x42, 0x10, 0x42, 0x12, 0x42, 0x29, 0x42, 0x40, 0x42, 0x00, 0x44,
++    0x02, 0x44, 0x05, 0x44, 0x08, 0x44, 0x11, 0x44, 0x14, 0x44, 0x19, 0x44, 0x20, 0x44, 0x41, 0x44,
++    0x44, 0x44, 0x50, 0x44, 0x80, 0x44, 0x94, 0x44, 0x01, 0x45, 0x04, 0x45, 0x10, 0x45, 0x24, 0x45,
++    0x40, 0x45, 0x9a, 0x45, 0x00, 0x46, 0x0a, 0x46, 0x44, 0x46, 0x50, 0x46, 0x01, 0x48, 0x04, 0x48,
++    0x10, 0x48, 0x40, 0x48, 0x45, 0x48, 0x54, 0x48, 0x62, 0x48, 0x00, 0x49, 0x11, 0x49, 0x44, 0x49,
++    0x50, 0x49, 0x69, 0x49, 0x04, 0x4a, 0x00, 0x50, 0x02, 0x50, 0x05, 0x50, 0x08, 0x50, 0x11, 0x50,
++    0x14, 0x50, 0x20, 0x50, 0x28, 0x50, 0x41, 0x50, 0x44, 0x50, 0x50, 0x50, 0x80, 0x50, 0x01, 0x51,
++    0x04, 0x51, 0x10, 0x51, 0x15, 0x51, 0x40, 0x51, 0x42, 0x51, 0x00, 0x52, 0x44, 0x52, 0xaa, 0x52,
++    0x01, 0x54, 0x04, 0x54, 0x10, 0x54, 0x21, 0x54, 0x40, 0x54, 0x60, 0x54, 0x81, 0x54, 0xa1, 0x54,
++    0x00, 0x55, 0x08, 0x55, 0x80, 0x55, 0x88, 0x55, 0x21, 0x56, 0x68, 0x56, 0xa1, 0x56, 0x00, 0x58,
++    0x14, 0x58, 0x41, 0x58, 0x50, 0x58, 0x99, 0x58, 0x1a, 0x59, 0x40, 0x59, 0x42, 0x59, 0x85, 0x5a,
++    0x01, 0x60, 0x04, 0x60, 0x10, 0x60, 0x40, 0x60, 0x54, 0x60, 0x62, 0x60, 0x86, 0x60, 0xa9, 0x60,
++    0x00, 0x61, 0x24, 0x62, 0x4a, 0x62, 0x92, 0x62, 0x00, 0x64, 0x16, 0x64, 0x10, 0x65, 0x40, 0x65,
++    0x45, 0x65, 0xa4, 0x65, 0x01, 0x68, 0x6a, 0x68, 0x25, 0x69, 0x06, 0x6a, 0x54, 0x6a, 0x62, 0x6a,
++    0x00, 0x80, 0x02, 0x80, 0x05, 0x80, 0x08, 0x80, 0x11, 0x80, 0x14, 0x80, 0x20, 0x80, 0x2a, 0x80,
++    0x41, 0x80, 0x44, 0x80, 0x50, 0x80, 0x80, 0x80, 0x82, 0x80, 0xa8, 0x80, 0xaa, 0x80, 0x01, 0x81,
++    0x04, 0x81, 0x06, 0x81, 0x10, 0x81, 0x40, 0x81, 0x51, 0x81, 0x59, 0x81, 0x00, 0x82, 0x20, 0x82,
++    0x80, 0x82, 0x82, 0x82, 0xa0, 0x82, 0xa8, 0x82, 0x01, 0x84, 0x04, 0x84, 0x10, 0x84, 0x12, 0x84,
++    0x15, 0x84, 0x40, 0x84, 0x60, 0x84, 0x89, 0x84, 0x00, 0x85, 0x44, 0x85, 0xa5, 0x85, 0x18, 0x86,
++    0x6a, 0x86, 0x00, 0x88, 0x08, 0x88, 0x25, 0x88, 0x5a, 0x88, 0x80, 0x88, 0x82, 0x88, 0xa8, 0x88,
++    0x06, 0x89, 0x22, 0x8a, 0x80, 0x8a, 0x88, 0x8a, 0x96, 0x8a, 0xa8, 0x8a, 0x01, 0x90, 0x04, 0x90,
++    0x10, 0x90, 0x40, 0x90, 0x56, 0x90, 0x84, 0x90, 0x00, 0x91, 0x22, 0x91, 0x64, 0x91, 0x56, 0x92,
++    0x89, 0x92, 0x00, 0x94, 0x05, 0x94, 0x44, 0x94, 0x50, 0x94, 0x58, 0x94, 0x29, 0x95, 0x90, 0x95,
++    0x92, 0x95, 0x41, 0x96, 0x51, 0x98, 0xa6, 0x98, 0x49, 0x99, 0x15, 0x9a, 0x60, 0x9a, 0x00, 0xa0,
++    0x02, 0xa0, 0x08, 0xa0, 0x0a, 0xa0, 0x20, 0xa0, 0x2a, 0xa0, 0xa0, 0xa0, 0x51, 0xa1, 0x59, 0xa1,
++    0xa6, 0xa1, 0x00, 0xa2, 0x02, 0xa2, 0x08, 0xa2, 0x2a, 0xa2, 0x80, 0xa2, 0xa0, 0xa2, 0x40, 0xa4,
++    0x95, 0xa4, 0x65, 0xa6, 0x98, 0xa6, 0x0a, 0xa8, 0x20, 0xa8, 0x22, 0xa8, 0x28, 0xa8, 0xa0, 0xa8,
++    0xa8, 0xa8, 0x04, 0xa9, 0x84, 0xa9, 0x86, 0xa9, 0x28, 0xaa, 0x2a, 0xaa, 0x91, 0xaa, 0xaa, 0xaa,
++};
++
++static const uint8_t __attribute__((aligned(128))) htp_iq2s_lut[HTP_IQ2S_TABLE_BYTES] = {
++    0x08, 0x08, 0x00, 0x00, 0x19, 0x08, 0x00, 0x00, 0x2b, 0x08, 0x00, 0x00, 0x2b, 0x08, 0x00, 0x00,
++    0x08, 0x19, 0x00, 0x00, 0x19, 0x19, 0x00, 0x00, 0x2b, 0x19, 0x00, 0x00, 0x2b, 0x19, 0x00, 0x00,
++    0x08, 0x2b, 0x00, 0x00, 0x19, 0x2b, 0x00, 0x00, 0x2b, 0x2b, 0x00, 0x00, 0x2b, 0x2b, 0x00, 0x00,
++    0x08, 0x2b, 0x00, 0x00, 0x19, 0x2b, 0x00, 0x00, 0x2b, 0x2b, 0x00, 0x00, 0x2b, 0x2b, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x02, 0x00, 0x05, 0x00, 0x08, 0x00, 0x0a, 0x00, 0x11, 0x00, 0x14, 0x00, 0x16, 0x00,
++    0x19, 0x00, 0x20, 0x00, 0x22, 0x00, 0x25, 0x00, 0x28, 0x00, 0x41, 0x00, 0x44, 0x00, 0x46, 0x00,
++    0x49, 0x00, 0x50, 0x00, 0x52, 0x00, 0x55, 0x00, 0x58, 0x00, 0x61, 0x00, 0x64, 0x00, 0x66, 0x00,
++    0x69, 0x00, 0x80, 0x00, 0x82, 0x00, 0x85, 0x00, 0x88, 0x00, 0x91, 0x00, 0x94, 0x00, 0xa0, 0x00,
++    0xa5, 0x00, 0xaa, 0x00, 0x01, 0x01, 0x04, 0x01, 0x06, 0x01, 0x09, 0x01, 0x10, 0x01, 0x12, 0x01,
++    0x15, 0x01, 0x18, 0x01, 0x21, 0x01, 0x24, 0x01, 0x40, 0x01, 0x42, 0x01, 0x45, 0x01, 0x48, 0x01,
++    0x51, 0x01, 0x54, 0x01, 0x56, 0x01, 0x59, 0x01, 0x60, 0x01, 0x65, 0x01, 0x68, 0x01, 0x81, 0x01,
++    0x84, 0x01, 0x90, 0x01, 0x92, 0x01, 0x95, 0x01, 0xa1, 0x01, 0xa4, 0x01, 0x00, 0x02, 0x02, 0x02,
++    0x05, 0x02, 0x08, 0x02, 0x11, 0x02, 0x14, 0x02, 0x20, 0x02, 0x2a, 0x02, 0x41, 0x02, 0x44, 0x02,
++    0x46, 0x02, 0x49, 0x02, 0x50, 0x02, 0x55, 0x02, 0x80, 0x02, 0x85, 0x02, 0x8a, 0x02, 0x94, 0x02,
++    0xa2, 0x02, 0x01, 0x04, 0x04, 0x04, 0x06, 0x04, 0x09, 0x04, 0x10, 0x04, 0x12, 0x04, 0x15, 0x04,
++    0x18, 0x04, 0x21, 0x04, 0x24, 0x04, 0x26, 0x04, 0x29, 0x04, 0x40, 0x04, 0x42, 0x04, 0x45, 0x04,
++    0x48, 0x04, 0x4a, 0x04, 0x51, 0x04, 0x54, 0x04, 0x56, 0x04, 0x59, 0x04, 0x60, 0x04, 0x62, 0x04,
++    0x65, 0x04, 0x81, 0x04, 0x84, 0x04, 0x86, 0x04, 0x89, 0x04, 0x90, 0x04, 0x95, 0x04, 0x98, 0x04,
++    0xa1, 0x04, 0xa4, 0x04, 0x00, 0x05, 0x02, 0x05, 0x05, 0x05, 0x08, 0x05, 0x0a, 0x05, 0x11, 0x05,
++    0x14, 0x05, 0x16, 0x05, 0x19, 0x05, 0x20, 0x05, 0x25, 0x05, 0x28, 0x05, 0x41, 0x05, 0x44, 0x05,
++    0x46, 0x05, 0x49, 0x05, 0x50, 0x05, 0x52, 0x05, 0x55, 0x05, 0x58, 0x05, 0x61, 0x05, 0x64, 0x05,
++    0x80, 0x05, 0x82, 0x05, 0x85, 0x05, 0x88, 0x05, 0x91, 0x05, 0x94, 0x05, 0xa0, 0x05, 0x01, 0x06,
++    0x04, 0x06, 0x06, 0x06, 0x09, 0x06, 0x10, 0x06, 0x15, 0x06, 0x40, 0x06, 0x45, 0x06, 0x48, 0x06,
++    0x51, 0x06, 0x54, 0x06, 0x60, 0x06, 0x81, 0x06, 0x84, 0x06, 0x90, 0x06, 0x00, 0x08, 0x02, 0x08,
++    0x05, 0x08, 0x08, 0x08, 0x11, 0x08, 0x14, 0x08, 0x16, 0x08, 0x19, 0x08, 0x20, 0x08, 0x25, 0x08,
++    0x2a, 0x08, 0x41, 0x08, 0x44, 0x08, 0x46, 0x08, 0x49, 0x08, 0x50, 0x08, 0x52, 0x08, 0x55, 0x08,
++    0x58, 0x08, 0x61, 0x08, 0x64, 0x08, 0x80, 0x08, 0x85, 0x08, 0x94, 0x08, 0xaa, 0x08, 0x01, 0x09,
++    0x04, 0x09, 0x10, 0x09, 0x12, 0x09, 0x15, 0x09, 0x18, 0x09, 0x21, 0x09, 0x40, 0x09, 0x45, 0x09,
++    0x48, 0x09, 0x51, 0x09, 0x54, 0x09, 0x60, 0x09, 0x81, 0x09, 0x90, 0x09, 0x00, 0x0a, 0x11, 0x0a,
++    0x14, 0x0a, 0x22, 0x0a, 0x28, 0x0a, 0x2a, 0x0a, 0x50, 0x0a, 0x99, 0x0a, 0x01, 0x10, 0x04, 0x10,
++    0x06, 0x10, 0x09, 0x10, 0x10, 0x10, 0x12, 0x10, 0x15, 0x10, 0x18, 0x10, 0x21, 0x10, 0x24, 0x10,
++    0x26, 0x10, 0x40, 0x10, 0x42, 0x10, 0x45, 0x10, 0x48, 0x10, 0x51, 0x10, 0x54, 0x10, 0x56, 0x10,
++    0x59, 0x10, 0x60, 0x10, 0x62, 0x10, 0x65, 0x10, 0x68, 0x10, 0x81, 0x10, 0x84, 0x10, 0x86, 0x10,
++    0x90, 0x10, 0x95, 0x10, 0x98, 0x10, 0xa1, 0x10, 0xa4, 0x10, 0x00, 0x11, 0x02, 0x11, 0x05, 0x11,
++    0x08, 0x11, 0x0a, 0x11, 0x11, 0x11, 0x14, 0x11, 0x16, 0x11, 0x19, 0x11, 0x20, 0x11, 0x22, 0x11,
++    0x25, 0x11, 0x28, 0x11, 0x41, 0x11, 0x44, 0x11, 0x46, 0x11, 0x49, 0x11, 0x50, 0x11, 0x52, 0x11,
++    0x55, 0x11, 0x58, 0x11, 0x61, 0x11, 0x64, 0x11, 0x80, 0x11, 0x82, 0x11, 0x85, 0x11, 0x88, 0x11,
++    0x91, 0x11, 0x94, 0x11, 0x01, 0x12, 0x04, 0x12, 0x09, 0x12, 0x10, 0x12, 0x15, 0x12, 0x21, 0x12,
++    0x24, 0x12, 0x40, 0x12, 0x45, 0x12, 0x51, 0x12, 0x54, 0x12, 0x81, 0x12, 0x84, 0x12, 0x90, 0x12,
++    0x00, 0x14, 0x02, 0x14, 0x05, 0x14, 0x08, 0x14, 0x11, 0x14, 0x14, 0x14, 0x16, 0x14, 0x19, 0x14,
++    0x20, 0x14, 0x25, 0x14, 0x28, 0x14, 0x41, 0x14, 0x44, 0x14, 0x46, 0x14, 0x49, 0x14, 0x50, 0x14,
++    0x52, 0x14, 0x55, 0x14, 0x58, 0x14, 0x61, 0x14, 0x64, 0x14, 0x80, 0x14, 0x82, 0x14, 0x85, 0x14,
++    0x88, 0x14, 0x91, 0x14, 0x94, 0x14, 0xa0, 0x14, 0x01, 0x15, 0x04, 0x15, 0x06, 0x15, 0x09, 0x15,
++    0x10, 0x15, 0x12, 0x15, 0x15, 0x15, 0x18, 0x15, 0x21, 0x15, 0x24, 0x15, 0x40, 0x15, 0x42, 0x15,
++    0x45, 0x15, 0x48, 0x15, 0x51, 0x15, 0x54, 0x15, 0x60, 0x15, 0x81, 0x15, 0x84, 0x15, 0x90, 0x15,
++    0x00, 0x16, 0x05, 0x16, 0x08, 0x16, 0x11, 0x16, 0x14, 0x16, 0x20, 0x16, 0x41, 0x16, 0x44, 0x16,
++    0x50, 0x16, 0x80, 0x16, 0xaa, 0x16, 0x01, 0x18, 0x04, 0x18, 0x06, 0x18, 0x09, 0x18, 0x10, 0x18,
++    0x15, 0x18, 0x18, 0x18, 0x21, 0x18, 0x40, 0x18, 0x42, 0x18, 0x45, 0x18, 0x48, 0x18, 0x51, 0x18,
++    0x54, 0x18, 0x60, 0x18, 0x81, 0x18, 0x84, 0x18, 0x00, 0x19, 0x02, 0x19, 0x05, 0x19, 0x08, 0x19,
++    0x11, 0x19, 0x14, 0x19, 0x20, 0x19, 0x41, 0x19, 0x44, 0x19, 0x50, 0x19, 0x69, 0x19, 0xa2, 0x19,
++    0x04, 0x1a, 0x10, 0x1a, 0x40, 0x1a, 0x56, 0x1a, 0x00, 0x20, 0x02, 0x20, 0x05, 0x20, 0x08, 0x20,
++    0x11, 0x20, 0x14, 0x20, 0x16, 0x20, 0x19, 0x20, 0x20, 0x20, 0x25, 0x20, 0x2a, 0x20, 0x41, 0x20,
++    0x44, 0x20, 0x50, 0x20, 0x52, 0x20, 0x55, 0x20, 0x64, 0x20, 0x80, 0x20, 0x8a, 0x20, 0x94, 0x20,
++    0xaa, 0x20, 0x01, 0x21, 0x04, 0x21, 0x10, 0x21, 0x12, 0x21, 0x15, 0x21, 0x21, 0x21, 0x40, 0x21,
++    0x42, 0x21, 0x45, 0x21, 0x51, 0x21, 0x54, 0x21, 0x60, 0x21, 0x81, 0x21, 0x84, 0x21, 0x90, 0x21,
++    0x00, 0x22, 0x0a, 0x22, 0x22, 0x22, 0x28, 0x22, 0x2a, 0x22, 0x44, 0x22, 0x50, 0x22, 0x88, 0x22,
++    0x8a, 0x22, 0xa8, 0x22, 0x01, 0x24, 0x04, 0x24, 0x06, 0x24, 0x09, 0x24, 0x10, 0x24, 0x15, 0x24,
++    0x18, 0x24, 0x21, 0x24, 0x24, 0x24, 0x40, 0x24, 0x42, 0x24, 0x45, 0x24, 0x48, 0x24, 0x51, 0x24,
++    0x54, 0x24, 0x60, 0x24, 0x81, 0x24, 0x84, 0x24, 0x90, 0x24, 0x00, 0x25, 0x05, 0x25, 0x08, 0x25,
++    0x11, 0x25, 0x14, 0x25, 0x20, 0x25, 0x41, 0x25, 0x44, 0x25, 0x50, 0x25, 0x66, 0x25, 0x80, 0x25,
++    0x01, 0x26, 0x04, 0x26, 0x10, 0x26, 0x40, 0x26, 0x59, 0x26, 0x00, 0x28, 0x05, 0x28, 0x11, 0x28,
++    0x14, 0x28, 0x41, 0x28, 0x44, 0x28, 0x50, 0x28, 0x8a, 0x28, 0xaa, 0x28, 0x01, 0x29, 0x04, 0x29,
++    0x10, 0x29, 0x95, 0x29, 0x0a, 0x2a, 0x22, 0x2a, 0x64, 0x2a, 0x88, 0x2a, 0x8a, 0x2a, 0x01, 0x40,
++    0x04, 0x40, 0x06, 0x40, 0x09, 0x40, 0x10, 0x40, 0x12, 0x40, 0x15, 0x40, 0x18, 0x40, 0x1a, 0x40,
++    0x21, 0x40, 0x24, 0x40, 0x26, 0x40, 0x40, 0x40, 0x42, 0x40, 0x45, 0x40, 0x48, 0x40, 0x4a, 0x40,
++    0x51, 0x40, 0x54, 0x40, 0x56, 0x40, 0x59, 0x40, 0x60, 0x40, 0x62, 0x40, 0x65, 0x40, 0x81, 0x40,
++    0x84, 0x40, 0x90, 0x40, 0x95, 0x40, 0x98, 0x40, 0xa1, 0x40, 0xa4, 0x40, 0x00, 0x41, 0x02, 0x41,
++    0x05, 0x41, 0x08, 0x41, 0x11, 0x41, 0x14, 0x41, 0x16, 0x41, 0x19, 0x41, 0x20, 0x41, 0x22, 0x41,
++    0x25, 0x41, 0x41, 0x41, 0x44, 0x41, 0x46, 0x41, 0x49, 0x41, 0x50, 0x41, 0x52, 0x41, 0x55, 0x41,
++    0x58, 0x41, 0x61, 0x41, 0x64, 0x41, 0x80, 0x41, 0x82, 0x41, 0x85, 0x41, 0x88, 0x41, 0x91, 0x41,
++    0x94, 0x41, 0xa0, 0x41, 0x01, 0x42, 0x04, 0x42, 0x10, 0x42, 0x12, 0x42, 0x15, 0x42, 0x18, 0x42,
++    0x24, 0x42, 0x40, 0x42, 0x45, 0x42, 0x48, 0x42, 0x51, 0x42, 0x54, 0x42, 0x60, 0x42, 0x81, 0x42,
++    0x84, 0x42, 0x00, 0x44, 0x02, 0x44, 0x05, 0x44, 0x08, 0x44, 0x0a, 0x44, 0x11, 0x44, 0x14, 0x44,
++    0x16, 0x44, 0x19, 0x44, 0x20, 0x44, 0x22, 0x44, 0x25, 0x44, 0x28, 0x44, 0x41, 0x44, 0x44, 0x44,
++    0x46, 0x44, 0x49, 0x44, 0x50, 0x44, 0x52, 0x44, 0x55, 0x44, 0x58, 0x44, 0x61, 0x44, 0x64, 0x44,
++    0x80, 0x44, 0x82, 0x44, 0x85, 0x44, 0x88, 0x44, 0x91, 0x44, 0x94, 0x44, 0xa0, 0x44, 0x01, 0x45,
++    0x04, 0x45, 0x06, 0x45, 0x09, 0x45, 0x10, 0x45, 0x12, 0x45, 0x15, 0x45, 0x18, 0x45, 0x21, 0x45,
++    0x24, 0x45, 0x40, 0x45, 0x42, 0x45, 0x45, 0x45, 0x48, 0x45, 0x51, 0x45, 0x54, 0x45, 0x60, 0x45,
++    0x6a, 0x45, 0x81, 0x45, 0x84, 0x45, 0x90, 0x45, 0x00, 0x46, 0x02, 0x46, 0x05, 0x46, 0x08, 0x46,
++    0x11, 0x46, 0x14, 0x46, 0x20, 0x46, 0x41, 0x46, 0x44, 0x46, 0x50, 0x46, 0x80, 0x46, 0xa5, 0x46,
++    0x01, 0x48, 0x04, 0x48, 0x09, 0x48, 0x10, 0x48, 0x12, 0x48, 0x15, 0x48, 0x18, 0x48, 0x21, 0x48,
++    0x24, 0x48, 0x40, 0x48, 0x42, 0x48, 0x45, 0x48, 0x48, 0x48, 0x51, 0x48, 0x54, 0x48, 0x60, 0x48,
++    0x84, 0x48, 0x90, 0x48, 0x00, 0x49, 0x02, 0x49, 0x05, 0x49, 0x08, 0x49, 0x11, 0x49, 0x14, 0x49,
++    0x20, 0x49, 0x41, 0x49, 0x44, 0x49, 0x50, 0x49, 0x80, 0x49, 0x96, 0x49, 0x01, 0x4a, 0x04, 0x4a,
++    0x10, 0x4a, 0x40, 0x4a, 0x00, 0x50, 0x02, 0x50, 0x05, 0x50, 0x08, 0x50, 0x11, 0x50, 0x14, 0x50,
++    0x16, 0x50, 0x19, 0x50, 0x20, 0x50, 0x22, 0x50, 0x25, 0x50, 0x28, 0x50, 0x41, 0x50, 0x44, 0x50,
++    0x46, 0x50, 0x49, 0x50, 0x50, 0x50, 0x52, 0x50, 0x55, 0x50, 0x58, 0x50, 0x61, 0x50, 0x64, 0x50,
++    0x80, 0x50, 0x82, 0x50, 0x85, 0x50, 0x88, 0x50, 0x91, 0x50, 0x94, 0x50, 0x01, 0x51, 0x04, 0x51,
++    0x06, 0x51, 0x09, 0x51, 0x10, 0x51, 0x12, 0x51, 0x15, 0x51, 0x18, 0x51, 0x21, 0x51, 0x24, 0x51,
++    0x40, 0x51, 0x42, 0x51, 0x45, 0x51, 0x48, 0x51, 0x51, 0x51, 0x54, 0x51, 0x60, 0x51, 0x81, 0x51,
++    0x84, 0x51, 0x90, 0x51, 0x00, 0x52, 0x05, 0x52, 0x08, 0x52, 0x11, 0x52, 0x14, 0x52, 0x20, 0x52,
++    0x41, 0x52, 0x44, 0x52, 0x50, 0x52, 0x69, 0x52, 0x80, 0x52, 0x01, 0x54, 0x04, 0x54, 0x06, 0x54,
++    0x09, 0x54, 0x10, 0x54, 0x12, 0x54, 0x15, 0x54, 0x18, 0x54, 0x21, 0x54, 0x24, 0x54, 0x40, 0x54,
++    0x42, 0x54, 0x45, 0x54, 0x48, 0x54, 0x51, 0x54, 0x54, 0x54, 0x60, 0x54, 0x81, 0x54, 0x84, 0x54,
++    0x90, 0x54, 0x00, 0x55, 0x02, 0x55, 0x05, 0x55, 0x08, 0x55, 0x11, 0x55, 0x14, 0x55, 0x20, 0x55,
++    0x41, 0x55, 0x44, 0x55, 0x50, 0x55, 0x80, 0x55, 0x01, 0x56, 0x04, 0x56, 0x10, 0x56, 0x26, 0x56,
++    0x40, 0x56, 0x00, 0x58, 0x02, 0x58, 0x05, 0x58, 0x08, 0x58, 0x11, 0x58, 0x14, 0x58, 0x20, 0x58,
++    0x41, 0x58, 0x44, 0x58, 0x50, 0x58, 0x5a, 0x58, 0x80, 0x58, 0x01, 0x59, 0x04, 0x59, 0x10, 0x59,
++    0x40, 0x59, 0x00, 0x5a, 0x19, 0x5a, 0x85, 0x5a, 0xa8, 0x5a, 0x01, 0x60, 0x04, 0x60, 0x06, 0x60,
++    0x10, 0x60, 0x12, 0x60, 0x15, 0x60, 0x18, 0x60, 0x21, 0x60, 0x24, 0x60, 0x40, 0x60, 0x45, 0x60,
++    0x48, 0x60, 0x51, 0x60, 0x54, 0x60, 0x60, 0x60, 0x84, 0x60, 0x90, 0x60, 0x00, 0x61, 0x02, 0x61,
++    0x05, 0x61, 0x08, 0x61, 0x11, 0x61, 0x14, 0x61, 0x20, 0x61, 0x41, 0x61, 0x44, 0x61, 0x50, 0x61,
++    0x80, 0x61, 0x99, 0x61, 0x04, 0x62, 0x10, 0x62, 0x40, 0x62, 0x56, 0x62, 0xa1, 0x62, 0x00, 0x64,
++    0x05, 0x64, 0x08, 0x64, 0x11, 0x64, 0x14, 0x64, 0x20, 0x64, 0x41, 0x64, 0x44, 0x64, 0x50, 0x64,
++    0x80, 0x64, 0x01, 0x65, 0x04, 0x65, 0x10, 0x65, 0x40, 0x65, 0x4a, 0x65, 0x68, 0x65, 0x92, 0x65,
++    0x00, 0x66, 0x94, 0x66, 0x01, 0x68, 0x04, 0x68, 0x10, 0x68, 0x65, 0x68, 0x98, 0x68, 0x00, 0x69,
++    0x2a, 0x69, 0x42, 0x6a, 0xa1, 0x6a, 0x00, 0x80, 0x02, 0x80, 0x05, 0x80, 0x08, 0x80, 0x11, 0x80,
++    0x14, 0x80, 0x19, 0x80, 0x20, 0x80, 0x25, 0x80, 0x41, 0x80, 0x44, 0x80, 0x50, 0x80, 0x52, 0x80,
++    0x55, 0x80, 0x58, 0x80, 0x61, 0x80, 0x80, 0x80, 0x85, 0x80, 0x91, 0x80, 0x94, 0x80, 0x01, 0x81,
++    0x04, 0x81, 0x09, 0x81, 0x10, 0x81, 0x12, 0x81, 0x15, 0x81, 0x18, 0x81, 0x21, 0x81, 0x24, 0x81,
++    0x40, 0x81, 0x42, 0x81, 0x45, 0x81, 0x48, 0x81, 0x51, 0x81, 0x54, 0x81, 0x81, 0x81, 0x84, 0x81,
++    0x90, 0x81, 0xa9, 0x81, 0x00, 0x82, 0x05, 0x82, 0x0a, 0x82, 0x11, 0x82, 0x14, 0x82, 0x41, 0x82,
++    0x44, 0x82, 0x50, 0x82, 0x01, 0x84, 0x04, 0x84, 0x06, 0x84, 0x09, 0x84, 0x10, 0x84, 0x12, 0x84,
++    0x15, 0x84, 0x18, 0x84, 0x21, 0x84, 0x40, 0x84, 0x42, 0x84, 0x45, 0x84, 0x48, 0x84, 0x51, 0x84,
++    0x54, 0x84, 0x60, 0x84, 0x81, 0x84, 0x84, 0x84, 0x90, 0x84, 0x00, 0x85, 0x02, 0x85, 0x05, 0x85,
++    0x08, 0x85, 0x11, 0x85, 0x14, 0x85, 0x20, 0x85, 0x41, 0x85, 0x44, 0x85, 0x50, 0x85, 0x80, 0x85,
++    0x8a, 0x85, 0x01, 0x86, 0x04, 0x86, 0x10, 0x86, 0x29, 0x86, 0x40, 0x86, 0x00, 0x88, 0x05, 0x88,
++    0x11, 0x88, 0x14, 0x88, 0x41, 0x88, 0x44, 0x88, 0x50, 0x88, 0xa2, 0x88, 0x01, 0x89, 0x04, 0x89,
++    0x40, 0x89, 0x65, 0x89, 0x22, 0x8a, 0x58, 0x8a, 0x5a, 0x8a, 0x82, 0x8a, 0xa2, 0x8a, 0x01, 0x90,
++    0x04, 0x90, 0x09, 0x90, 0x10, 0x90, 0x12, 0x90, 0x15, 0x90, 0x18, 0x90, 0x24, 0x90, 0x40, 0x90,
++    0x42, 0x90, 0x45, 0x90, 0x48, 0x90, 0x51, 0x90, 0x54, 0x90, 0x60, 0x90, 0x81, 0x90, 0x84, 0x90,
++    0x90, 0x90, 0x00, 0x91, 0x05, 0x91, 0x11, 0x91, 0x14, 0x91, 0x41, 0x91, 0x44, 0x91, 0x50, 0x91,
++    0x5a, 0x91, 0x01, 0x92, 0x04, 0x92, 0x10, 0x92, 0x40, 0x92, 0xa6, 0x92, 0x00, 0x94, 0x02, 0x94,
++    0x05, 0x94, 0x08, 0x94, 0x11, 0x94, 0x14, 0x94, 0x20, 0x94, 0x41, 0x94, 0x44, 0x94, 0x50, 0x94,
++    0x80, 0x94, 0x96, 0x94, 0x01, 0x95, 0x04, 0x95, 0x10, 0x95, 0x40, 0x95, 0x98, 0x95, 0xa1, 0x95,
++    0x00, 0x96, 0x46, 0x96, 0x64, 0x96, 0x01, 0x98, 0x04, 0x98, 0x10, 0x98, 0x26, 0x98, 0x40, 0x98,
++    0xa9, 0x98, 0x00, 0x99, 0x49, 0x99, 0x52, 0x99, 0x90, 0x9a, 0x00, 0xa0, 0x05, 0xa0, 0x0a, 0xa0,
++    0x14, 0xa0, 0x22, 0xa0, 0x2a, 0xa0, 0x41, 0xa0, 0x44, 0xa0, 0x50, 0xa0, 0xa2, 0xa0, 0xaa, 0xa0,
++    0x40, 0xa1, 0x65, 0xa1, 0x02, 0xa2, 0x0a, 0xa2, 0x22, 0xa2, 0x28, 0xa2, 0x2a, 0xa2, 0x82, 0xa2,
++    0x88, 0xa2, 0x8a, 0xa2, 0xa8, 0xa2, 0x01, 0xa4, 0x04, 0xa4, 0x10, 0xa4, 0x40, 0xa4, 0x89, 0xa4,
++    0xa4, 0xa4, 0x00, 0xa5, 0x19, 0xa5, 0x51, 0xa6, 0x0a, 0xa8, 0x28, 0xa8, 0xa2, 0xa8, 0x54, 0xa9,
++    0x86, 0xa9, 0x08, 0xaa, 0x0a, 0xaa, 0x20, 0xaa, 0x22, 0xaa, 0x28, 0xaa, 0x88, 0xaa, 0xaa, 0xaa,
++};
++
++static const uint8_t __attribute__((aligned(128))) htp_iq3xxs_lut[HTP_IQ3XXS_TABLE_BYTES] = {
++    0x04, 0x00, 0x0c, 0x00, 0x14, 0x00, 0x1c, 0x00, 0x24, 0x00, 0x2c, 0x00, 0x34, 0x00, 0x3e, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x04, 0x00, 0x0c, 0x00, 0x14, 0x00, 0x1c, 0x00, 0x24, 0x00, 0x2c, 0x00, 0x34, 0x00, 0x3e, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x02, 0x00, 0x04, 0x00, 0x11, 0x00, 0x13, 0x00, 0x17, 0x00, 0x20, 0x00, 0x22, 0x00,
++    0x31, 0x00, 0x42, 0x00, 0x73, 0x00, 0x75, 0x00, 0x01, 0x01, 0x03, 0x01, 0x10, 0x01, 0x12, 0x01,
++    0x21, 0x01, 0x25, 0x01, 0x30, 0x01, 0x32, 0x01, 0x41, 0x01, 0x54, 0x01, 0x70, 0x01, 0x00, 0x02,
++    0x02, 0x02, 0x04, 0x02, 0x11, 0x02, 0x20, 0x02, 0x22, 0x02, 0x31, 0x02, 0x33, 0x02, 0x37, 0x02,
++    0x51, 0x02, 0x57, 0x02, 0x75, 0x02, 0x01, 0x03, 0x07, 0x03, 0x10, 0x03, 0x12, 0x03, 0x25, 0x03,
++    0x70, 0x03, 0x13, 0x04, 0x37, 0x04, 0x44, 0x04, 0x57, 0x04, 0x73, 0x04, 0x75, 0x04, 0x01, 0x05,
++    0x07, 0x05, 0x32, 0x05, 0x52, 0x05, 0x35, 0x06, 0x64, 0x06, 0x10, 0x07, 0x14, 0x07, 0x16, 0x07,
++    0x43, 0x07, 0x61, 0x07, 0x01, 0x10, 0x03, 0x10, 0x10, 0x10, 0x12, 0x10, 0x21, 0x10, 0x23, 0x10,
++    0x30, 0x10, 0x32, 0x10, 0x34, 0x10, 0x47, 0x10, 0x50, 0x10, 0x00, 0x11, 0x02, 0x11, 0x11, 0x11,
++    0x20, 0x11, 0x22, 0x11, 0x01, 0x12, 0x03, 0x12, 0x10, 0x12, 0x12, 0x12, 0x21, 0x12, 0x30, 0x12,
++    0x72, 0x12, 0x00, 0x13, 0x02, 0x13, 0x20, 0x13, 0x31, 0x13, 0x46, 0x13, 0x66, 0x13, 0x01, 0x14,
++    0x05, 0x14, 0x50, 0x14, 0x20, 0x15, 0x24, 0x15, 0x46, 0x15, 0x71, 0x15, 0x05, 0x16, 0x22, 0x17,
++    0x40, 0x17, 0x00, 0x20, 0x02, 0x20, 0x11, 0x20, 0x13, 0x20, 0x20, 0x20, 0x22, 0x20, 0x26, 0x20,
++    0x31, 0x20, 0x42, 0x20, 0x01, 0x21, 0x03, 0x21, 0x05, 0x21, 0x10, 0x21, 0x12, 0x21, 0x21, 0x21,
++    0x30, 0x21, 0x63, 0x21, 0x67, 0x21, 0x70, 0x21, 0x00, 0x22, 0x02, 0x22, 0x11, 0x22, 0x17, 0x22,
++    0x20, 0x22, 0x22, 0x22, 0x37, 0x22, 0x40, 0x22, 0x55, 0x22, 0x01, 0x23, 0x10, 0x23, 0x14, 0x23,
++    0x70, 0x23, 0x74, 0x23, 0x35, 0x24, 0x53, 0x24, 0x03, 0x25, 0x27, 0x25, 0x41, 0x25, 0x74, 0x25,
++    0x01, 0x27, 0x03, 0x27, 0x16, 0x27, 0x45, 0x27, 0x01, 0x30, 0x10, 0x30, 0x12, 0x30, 0x21, 0x30,
++    0x23, 0x30, 0x50, 0x30, 0x65, 0x30, 0x72, 0x30, 0x00, 0x31, 0x02, 0x31, 0x20, 0x31, 0x31, 0x31,
++    0x44, 0x31, 0x46, 0x31, 0x01, 0x32, 0x03, 0x32, 0x10, 0x32, 0x25, 0x32, 0x52, 0x32, 0x72, 0x32,
++    0x11, 0x33, 0x33, 0x33, 0x30, 0x34, 0x47, 0x34, 0x72, 0x34, 0x00, 0x35, 0x06, 0x35, 0x22, 0x35,
++    0x55, 0x35, 0x14, 0x36, 0x36, 0x36, 0x63, 0x36, 0x33, 0x37, 0x60, 0x37, 0x04, 0x40, 0x17, 0x40,
++    0x35, 0x40, 0x37, 0x40, 0x53, 0x40, 0x57, 0x40, 0x74, 0x41, 0x20, 0x42, 0x37, 0x42, 0x40, 0x42,
++    0x60, 0x42, 0x66, 0x42, 0x07, 0x43, 0x45, 0x43, 0x04, 0x44, 0x51, 0x44, 0x64, 0x44, 0x25, 0x45,
++    0x43, 0x45, 0x70, 0x45, 0x05, 0x47, 0x10, 0x47, 0x12, 0x47, 0x30, 0x47, 0x12, 0x50, 0x41, 0x50,
++    0x70, 0x50, 0x00, 0x51, 0x06, 0x51, 0x26, 0x51, 0x55, 0x51, 0x14, 0x52, 0x32, 0x52, 0x72, 0x52,
++    0x02, 0x53, 0x53, 0x53, 0x10, 0x54, 0x23, 0x54, 0x27, 0x54, 0x72, 0x54, 0x02, 0x55, 0x31, 0x55,
++    0x50, 0x56, 0x24, 0x57, 0x42, 0x57, 0x24, 0x60, 0x44, 0x60, 0x46, 0x60, 0x64, 0x60, 0x21, 0x61,
++    0x61, 0x61, 0x17, 0x62, 0x64, 0x62, 0x30, 0x63, 0x36, 0x63, 0x44, 0x64, 0x05, 0x65, 0x52, 0x65,
++    0x33, 0x66, 0x03, 0x67, 0x21, 0x67, 0x03, 0x70, 0x05, 0x70, 0x07, 0x70, 0x10, 0x70, 0x32, 0x70,
++    0x52, 0x70, 0x26, 0x71, 0x40, 0x71, 0x12, 0x72, 0x45, 0x72, 0x52, 0x72, 0x00, 0x73, 0x15, 0x73,
++    0x33, 0x73, 0x60, 0x73, 0x21, 0x74, 0x41, 0x74, 0x00, 0x75, 0x02, 0x75, 0x24, 0x75, 0x30, 0x76,
++};
++
++#endif /* HTP_IQ_EXTRA_TABLES_H */
+diff --git a/ggml/src/ggml-hexagon/htp/matmul-hmx-f16.c b/ggml/src/ggml-hexagon/htp/matmul-hmx-f16.c
+index 8b42d2b86..0a421b4bc 100644
+--- a/ggml/src/ggml-hexagon/htp/matmul-hmx-f16.c
++++ b/ggml/src/ggml-hexagon/htp/matmul-hmx-f16.c
+@@ -393,6 +393,16 @@ static void hmx_f16_transfer_act_gathered_worker(const htp_thread_t * th, unsign
+     }
+ }
+ 
++static inline uint32_t hmx_f16_col_scale_f16_bits(int weight_type) {
++    if (weight_type == HTP_TYPE_IQ2_XXS || weight_type == HTP_TYPE_IQ2_XS || weight_type == HTP_TYPE_IQ2_S) {
++        return IQ2XXS_D_SCALE_F16; // 0.125 in FP16 (zero-cycle HMX column scale!)
++    }
++    if (weight_type == HTP_TYPE_IQ3_XXS) {
++        return IQ3XXS_D_SCALE_F16; // 0.25 in FP16
++    }
++    return 0x3c00u; // 1.0 in FP16
++}
++
+ static inline tiled_dequant_task_fn_t hmx_f16_get_dequant_worker_fn(int weight_type, bool is_tiled) {
+     switch (weight_type) {
+         case HTP_TYPE_Q4_0:    return dequantize_tiled_weight_to_fp16_task_q4_0;
+@@ -404,6 +414,9 @@ static inline tiled_dequant_task_fn_t hmx_f16_get_dequant_worker_fn(int weight_t
+         case HTP_TYPE_NVFP4:   return dequantize_tiled_weight_to_fp16_task_nvfp4;
+         case HTP_TYPE_F8_E4M3: return dequantize_tiled_weight_to_fp16_task_f8_e4m3;
+         case HTP_TYPE_IQ2_XXS: return dequantize_tiled_weight_to_fp16_task_iq2_xxs;
++        case HTP_TYPE_IQ2_XS:  return dequantize_tiled_weight_to_fp16_task_iq2_xs;
++        case HTP_TYPE_IQ2_S:   return dequantize_tiled_weight_to_fp16_task_iq2_s;
++        case HTP_TYPE_IQ3_XXS: return dequantize_tiled_weight_to_fp16_task_iq3_xxs;
+         case HTP_TYPE_Q8_0:    return dequantize_tiled_weight_to_fp16_task_q8_0;
+         case HTP_TYPE_Q5_0:    return dequantize_tiled_weight_to_fp16_task_q5_0;
+         case HTP_TYPE_Q5_1:
+@@ -1345,9 +1358,9 @@ int hmx_f16_mm_2d(
+     };
+     __fp16  * vtcm_scales    = VTCM_LAYOUT_PTR(__fp16, base, L.off_scales);
+ 
+-    hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(0x3c00)); // scale: 1.0, bias: 0.0 in FP16
++    hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(hmx_f16_col_scale_f16_bits(weight_type)));
+     if (L.lut_bytes > 0) {
+-        iq2xxs_lut_copy(base + L.off_lut);
++        iq_lut_cache_invalidate(); iq_lut_copy_for_type(base + L.off_lut, weight_type);
+     }
+ 
+     void * vtcm_bias = VTCM_LAYOUT_PTR_OPTIONAL(void, base, L.off_bias, has_bias);
+@@ -1534,7 +1547,7 @@ int hmx_f16_mm_batched(
+         dma_queue_pop(params->weight_dma);
+     }
+ 
+-    hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(0x3c00));
++    hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(hmx_f16_col_scale_f16_bits(params->weight_type)));
+ 
+     FARF(HIGH, "%s: grouped path m=%d k=%d n=%d group=%d streams=%d mc=%zu nc=%zu vtcm=%zu/%zu",
+          __func__, params->m, params->k, params->n, group_size, params->ne13,
+@@ -2065,9 +2078,9 @@ int hmx_f16_mm_nx_glu_2d(struct htp_ops_context * octx, const struct htp_mm_kern
+         return HTP_STATUS_NO_SUPPORT;
+     }
+ 
+-    hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(0x3c00));
++    hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(hmx_f16_col_scale_f16_bits(weight_type)));
+     if (L.lut_bytes > 0) {
+-        iq2xxs_lut_copy(base + L.off_lut);
++        iq_lut_cache_invalidate(); iq_lut_copy_for_type(base + L.off_lut, weight_type);
+     }
+ 
+     int m_start = 0;
+@@ -2613,9 +2626,9 @@ int hmx_f16_mm_nx_2d(struct htp_ops_context * octx, const struct htp_mm_kernel_p
+         htp_mm_load_norm(octx->ctx->dma[0], vtcm_norm, vtcm_f32_act, norm_w, (uint32_t) k_valid, act_elem_size == sizeof(__fp16));
+     }
+ 
+-    hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(0x3c00));
++    hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(hmx_f16_col_scale_f16_bits(octx->src[0]->type)));
+     if (L.lut_bytes > 0) {
+-        iq2xxs_lut_copy(base + L.off_lut);
++        iq_lut_cache_invalidate(); iq_lut_copy_for_type(base + L.off_lut, octx->src[0]->type);
+     }
+ 
+     int m_start = 0;
+@@ -2784,7 +2797,7 @@ int hmx_f16_mm_id_2d(
+     float   * vtcm_scale    = VTCM_LAYOUT_PTR_OPTIONAL(float, base, L.off_scale, has_scale);
+     uint8_t * vtcm_lut      = VTCM_LAYOUT_PTR_OPTIONAL(uint8_t, base, L.off_lut, L.lut_bytes > 0);
+ 
+-    hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(0x3c00));
++    hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(hmx_f16_col_scale_f16_bits(weight_type)));
+     if (has_scale) {
+         htp_mm_load_scale(weight_dma, vtcm_scale, scale_addr, scale_bytes, !scale_per_channel);
+     }
+@@ -2793,7 +2806,7 @@ int hmx_f16_mm_id_2d(
+     const uint32_t scale_ct_stride   = scale_per_channel ? 32u : 0u;
+     const uint32_t scale_c_mask      = scale_per_channel ? ~0u : 0u;
+     if (L.lut_bytes > 0) {
+-        iq2xxs_lut_copy(vtcm_lut);
++        iq_lut_copy_for_type(vtcm_lut, weight_type);
+     }
+ 
+     htp_trace_event_stop(tr, HTP_TRACE_EVT_INIT, 0);
+diff --git a/ggml/src/ggml-hexagon/htp/matmul-hvx.c b/ggml/src/ggml-hexagon/htp/matmul-hvx.c
+index 9695d7963..be12f04ae 100644
+--- a/ggml/src/ggml-hexagon/htp/matmul-hvx.c
++++ b/ggml/src/ggml-hexagon/htp/matmul-hvx.c
+@@ -1693,6 +1693,21 @@ static int hvx_mm_init_tiled_vec_dot(struct htp_mm_context * mmctx, enum htp_dat
+             mmctx->vec_dot_32x1 = tiled_vec_dot_iq2xxs_32x1;
+             mmctx->vec_dot_32x2 = tiled_vec_dot_iq2xxs_32x2;
+             return 0;
++        case HTP_TYPE_IQ2_XS:
++            mmctx->type         = "iq2xs_tiled-f32";
++            mmctx->vec_dot_32x1 = tiled_vec_dot_iq2xs_32x1;
++            mmctx->vec_dot_32x2 = tiled_vec_dot_iq2xs_32x2;
++            return 0;
++        case HTP_TYPE_IQ2_S:
++            mmctx->type         = "iq2s_tiled-f32";
++            mmctx->vec_dot_32x1 = tiled_vec_dot_iq2s_32x1;
++            mmctx->vec_dot_32x2 = tiled_vec_dot_iq2s_32x2;
++            return 0;
++        case HTP_TYPE_IQ3_XXS:
++            mmctx->type         = "iq3xxs_tiled-f32";
++            mmctx->vec_dot_32x1 = tiled_vec_dot_iq3xxs_32x1;
++            mmctx->vec_dot_32x2 = tiled_vec_dot_iq3xxs_32x2;
++            return 0;
+         case HTP_TYPE_MXFP4:
+             mmctx->type         = "mxfp4_tiled-f32";
+             mmctx->vec_dot_32x1 = tiled_vec_dot_mxfp4_32x1;
+diff --git a/ggml/src/ggml-hexagon/htp/matmul-internal.h b/ggml/src/ggml-hexagon/htp/matmul-internal.h
+index 9458dc152..d7aa775a6 100644
+--- a/ggml/src/ggml-hexagon/htp/matmul-internal.h
++++ b/ggml/src/ggml-hexagon/htp/matmul-internal.h
+@@ -71,12 +71,15 @@ extern const uint8_t kvalues_mxfp4_lut[];
+ extern const uint8_t * iq2xxs_vtcm_lut;
+ 
+ void iq2xxs_lut_copy(uint8_t * restrict lut);
++void iq_lut_copy_for_type(uint8_t * restrict lut, int wtype);
++void iq_lut_cache_invalidate(void);
+ 
+ static inline void hvx_mm_iq2xxs_lut_init(uint8_t * restrict base, const struct htp_mm_hvx_vtcm_layout * restrict L) {
+     if (L->lut_bytes == 0) {
+         return;
+     }
+-    iq2xxs_lut_copy(base + L->off_lut);
++    iq_lut_cache_invalidate();
++    iq_lut_copy_for_type(base + L->off_lut, L->lut_type);
+ }
+ 
+ // --- Shared Quant Unpack Helpers ---
+@@ -261,6 +264,231 @@ static inline HVX_Vector iq2xxs_gather_d(const uint8_t * restrict sb) {
+     return v_dd;
+ }
+ 
++
++static inline HVX_Vector hvx_unpack_u8_to_u32_linear(HVX_Vector v) {
++    const HVX_Vector v_zero = Q6_V_vzero();
++    const HVX_Vector v_u16  = Q6_V_lo_W(Q6_W_vshuff_VVR(v_zero, v, -1));
++    return Q6_V_lo_W(Q6_W_vshuff_VVR(v_zero, v_u16, -2));
++}
++
++// ==================== IQ2_XS HVX Gather + Decode ====================
++static inline HVX_Vector * iq2xs_tile_scratch(const uint8_t * tile) {
++    return (HVX_Vector *) (tile + htp_tensor_get_tile_padded_size(HTP_TYPE_IQ2_XS) - HTP_TENSOR_TILE_SCRATCH_IQ2_XS);
++}
++static inline void iq2xs_gather_issue(const uint8_t * restrict tile, HVX_Vector * restrict v_s01, HVX_Vector * restrict v_s23) {
++    HVX_Vector * restrict v_scr = iq2xs_tile_scratch(tile);
++    const uint8_t *  grid   = iq2xxs_vtcm_lut + HTP_IQ2XS_GRID_OFF;
++    const HVX_Vector v_lane = hvx_vmem(iq2xxs_vtcm_lut + HTP_IQ2XS_NIBBLE_BYTES);
++    const HVX_Vector v_gmask = Q6_V_vsplat_R(0x01FF01FF);
++    HVX_VectorPair p   = Q6_W_vdeal_VVR(hvx_vmem(tile + VLEN), hvx_vmem(tile), -4);
++    HVX_Vector     v01 = Q6_V_lo_W(p);
++    HVX_Vector     v23 = Q6_V_hi_W(p);
++    HVX_Vector v_off0 = Q6_Vh_vadd_VhVh(Q6_Vh_vasl_VhR(Q6_V_vand_VV(v01, v_gmask), 1), v_lane);
++    HVX_Vector v_off1 = Q6_Vh_vadd_VhVh(Q6_Vh_vasl_VhR(Q6_V_vand_VV(v23, v_gmask), 1), v_lane);
++    Q6_vgather_ARMVh(&v_scr[0], (size_t) grid, HTP_IQ2XS_GRID_REGION - 1, v_off0);
++    Q6_vgather_ARMVh(&v_scr[1], (size_t) grid, HTP_IQ2XS_GRID_REGION - 1, v_off1);
++    *v_s01 = Q6_Vuh_vlsr_VuhR(v01, 9);
++    *v_s23 = Q6_Vuh_vlsr_VuhR(v23, 9);
++}
++static inline void iq2xs_gather_wait(const uint8_t * restrict tile, HVX_Vector * restrict v_c) {
++    HVX_Vector * restrict v_scr = iq2xs_tile_scratch(tile);
++    hvx_gather_sync(&v_scr[1]);
++    v_c[0] = v_scr[0];
++    v_c[1] = v_scr[1];
++}
++static inline void iq2xs_decode_expand(const uint8_t * restrict tile, const HVX_Vector * restrict v_c,
++                                       HVX_Vector v_s01, HVX_Vector v_s23,
++                                       HVX_Vector * restrict v_w, HVX_Vector * restrict v_ls0, HVX_Vector * restrict v_ls1) {
++    const HVX_Vector v_zero     = Q6_V_vzero();
++    const HVX_Vector v_one      = Q6_V_vsplat_R(1);
++    const HVX_Vector v_sgn_mask = Q6_V_vsplat_R(IQ2XXS_SIGN_MASK);
++    const HVX_Vector v_nib_lut  = hvx_vmem(iq2xxs_vtcm_lut);
++    #pragma unroll
++    for (int l = 0; l < 4; l++) {
++        HVX_Vector v_sp = (l < 2) ? v_s01 : v_s23;
++        HVX_Vector v_s7 = (l & 1) ? Q6_Vuw_vlsr_VuwR(v_sp, 16) : Q6_V_vand_VV(v_sp, v_sgn_mask);
++        HVX_Vector v_t  = Q6_Vh_vpopcount_Vh(v_s7);
++        HVX_Vector v_s  = Q6_V_vor_VV(v_s7, Q6_Vw_vasl_VwR(Q6_V_vand_VV(v_t, v_one), IQ2XXS_PARITY_SHIFT));
++        HVX_Vector v_s16 = Q6_V_vor_VV(v_s, Q6_Vw_vasl_VwR(v_s, 8));
++        HVX_Vector v_rep = Q6_V_vor_VV(v_s16, Q6_Vw_vasl_VwR(v_s16, 16));
++        HVX_VectorPred q_lo = Q6_Q_vand_VR(v_rep, IQ2XXS_SIGN_PRED_LO);
++        HVX_VectorPred q_hi = Q6_Q_vand_VR(v_rep, IQ2XXS_SIGN_PRED_HI);
++
++        HVX_Vector v_c2 = v_c[l >> 1];
++        HVX_Vector v_d  = (l & 1) ? Q6_Vh_vshuffo_VhVh(v_c2, v_c2) : Q6_Vh_vshuffe_VhVh(v_c2, v_c2);
++        HVX_Vector v_n  = Q6_V_vor_VV(Q6_V_vand_VV(v_d, Q6_V_vsplat_R(IQ2XXS_NIB_LO_MASK)),
++                                      Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(v_d, 4), Q6_V_vsplat_R(IQ2XXS_NIB_HI_MASK)));
++        HVX_VectorPair p_g = Q6_Wh_vlut16_VbVhR(v_n, v_nib_lut, 0);
++        HVX_Vector v_g0 = Q6_V_lo_W(p_g);
++        HVX_Vector v_g1 = Q6_V_hi_W(p_g);
++        v_w[2 * l + 0] = Q6_V_vmux_QVV(q_lo, Q6_Vb_vsub_VbVb(v_zero, v_g0), v_g0);
++        v_w[2 * l + 1] = Q6_V_vmux_QVV(q_hi, Q6_Vb_vsub_VbVb(v_zero, v_g1), v_g1);
++    }
++    HVX_Vector v_sc_w = hvx_unpack_u8_to_u32_linear(hvx_vmem(tile + 256));
++    *v_ls0 = Q6_Vw_vadd_VwVw(Q6_Vw_vasl_VwR(Q6_V_vand_VV(v_sc_w, Q6_V_vsplat_R(0xF)), 1), v_one);
++    *v_ls1 = Q6_Vw_vadd_VwVw(Q6_Vw_vasl_VwR(Q6_Vuw_vlsr_VuwR(v_sc_w, 4), 1), v_one);
++}
++static inline HVX_Vector iq2xs_gather_d(const uint8_t * restrict sb) {
++    const uint32_t padded = htp_tensor_get_tile_padded_size(HTP_TYPE_IQ2_XS);
++    HVX_Vector v_dd = Q6_V_vzero();
++    #pragma unroll
++    for (int j = 0; j < IQ2XXS_TILES_PER_SB; j++) {
++        HVX_Vector v = Q6_V_vror_VR(hvx_vmem(sb + j * padded + 256), 32);
++        v_dd = Q6_V_vmux_QVV(Q6_Q_vsetq_R(IQ2XXS_D_SLICE_BYTES * j), v_dd,
++                             Q6_V_vror_VR(v, (VLEN - IQ2XXS_D_SLICE_BYTES * j) & (VLEN - 1)));
++    }
++    return v_dd;
++}
++
++// ==================== IQ2_S HVX Gather + Decode ====================
++static inline HVX_Vector * iq2s_tile_scratch(const uint8_t * tile) {
++    return (HVX_Vector *) (tile + htp_tensor_get_tile_padded_size(HTP_TYPE_IQ2_S) - HTP_TENSOR_TILE_SCRATCH_IQ2_S);
++}
++static inline HVX_Vector iq2s_gather_issue(const uint8_t * restrict tile) {
++    HVX_Vector * restrict v_scr = iq2s_tile_scratch(tile);
++    const uint8_t *  grid   = iq2xxs_vtcm_lut + HTP_IQ2S_GRID_OFF;
++    const HVX_Vector v_lane = hvx_vmem(iq2xxs_vtcm_lut + HTP_IQ2S_NIBBLE_BYTES);
++    const HVX_Vector v_qlo  = hvx_vmem(tile);
++    const HVX_Vector v_qh   = hvx_unpack_u8_to_u32_linear(hvx_vmem(tile + 256));
++    const HVX_Vector v_mff  = Q6_V_vsplat_R(0xFF);
++    const HVX_Vector v_m300 = Q6_V_vsplat_R(0x300);
++
++    HVX_Vector g0 = Q6_V_vor_VV(Q6_V_vand_VV(v_qlo, v_mff), Q6_V_vand_VV(Q6_Vw_vasl_VwR(v_qh, 8), v_m300));
++    HVX_Vector g1 = Q6_V_vor_VV(Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(v_qlo, 8), v_mff), Q6_V_vand_VV(Q6_Vw_vasl_VwR(v_qh, 6), v_m300));
++    HVX_Vector g2 = Q6_V_vor_VV(Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(v_qlo, 16), v_mff), Q6_V_vand_VV(Q6_Vw_vasl_VwR(v_qh, 4), v_m300));
++    HVX_Vector g3 = Q6_V_vor_VV(Q6_Vuw_vlsr_VuwR(v_qlo, 24), Q6_V_vand_VV(Q6_Vw_vasl_VwR(v_qh, 2), v_m300));
++
++    HVX_Vector v01 = Q6_V_vor_VV(g0, Q6_Vw_vasl_VwR(g1, 16));
++    HVX_Vector v23 = Q6_V_vor_VV(g2, Q6_Vw_vasl_VwR(g3, 16));
++    HVX_Vector v_off0 = Q6_Vh_vadd_VhVh(Q6_Vh_vasl_VhR(v01, 1), v_lane);
++    HVX_Vector v_off1 = Q6_Vh_vadd_VhVh(Q6_Vh_vasl_VhR(v23, 1), v_lane);
++    Q6_vgather_ARMVh(&v_scr[0], (size_t) grid, HTP_IQ2S_GRID_REGION - 1, v_off0);
++    Q6_vgather_ARMVh(&v_scr[1], (size_t) grid, HTP_IQ2S_GRID_REGION - 1, v_off1);
++    return hvx_vmem(tile + 128); // direct 4x8-bit signs (ZERO popcount!)
++}
++static inline void iq2s_gather_wait(const uint8_t * restrict tile, HVX_Vector * restrict v_c) {
++    HVX_Vector * restrict v_scr = iq2s_tile_scratch(tile);
++    hvx_gather_sync(&v_scr[1]);
++    v_c[0] = v_scr[0];
++    v_c[1] = v_scr[1];
++}
++static inline void iq2s_decode_expand(const uint8_t * restrict tile, const HVX_Vector * restrict v_c, HVX_Vector v_signs,
++                                      HVX_Vector * restrict v_w, HVX_Vector * restrict v_ls0, HVX_Vector * restrict v_ls1) {
++    const HVX_Vector v_zero    = Q6_V_vzero();
++    const HVX_Vector v_one     = Q6_V_vsplat_R(1);
++    const HVX_Vector v_mff     = Q6_V_vsplat_R(0xFF);
++    const HVX_Vector v_nib_lut = hvx_vmem(iq2xxs_vtcm_lut);
++    #pragma unroll
++    for (int l = 0; l < 4; l++) {
++        HVX_Vector v_s   = Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(v_signs, 8 * l), v_mff);
++        HVX_Vector v_s16 = Q6_V_vor_VV(v_s, Q6_Vw_vasl_VwR(v_s, 8));
++        HVX_Vector v_rep = Q6_V_vor_VV(v_s16, Q6_Vw_vasl_VwR(v_s16, 16));
++        HVX_VectorPred q_lo = Q6_Q_vand_VR(v_rep, IQ2XXS_SIGN_PRED_LO);
++        HVX_VectorPred q_hi = Q6_Q_vand_VR(v_rep, IQ2XXS_SIGN_PRED_HI);
++
++        HVX_Vector v_c2 = v_c[l >> 1];
++        HVX_Vector v_d  = (l & 1) ? Q6_Vh_vshuffo_VhVh(v_c2, v_c2) : Q6_Vh_vshuffe_VhVh(v_c2, v_c2);
++        HVX_Vector v_n  = Q6_V_vor_VV(Q6_V_vand_VV(v_d, Q6_V_vsplat_R(IQ2XXS_NIB_LO_MASK)),
++                                      Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(v_d, 4), Q6_V_vsplat_R(IQ2XXS_NIB_HI_MASK)));
++        HVX_VectorPair p_g = Q6_Wh_vlut16_VbVhR(v_n, v_nib_lut, 0);
++        HVX_Vector v_g0 = Q6_V_lo_W(p_g);
++        HVX_Vector v_g1 = Q6_V_hi_W(p_g);
++        v_w[2 * l + 0] = Q6_V_vmux_QVV(q_lo, Q6_Vb_vsub_VbVb(v_zero, v_g0), v_g0);
++        v_w[2 * l + 1] = Q6_V_vmux_QVV(q_hi, Q6_Vb_vsub_VbVb(v_zero, v_g1), v_g1);
++    }
++    HVX_Vector v_sc_b = Q6_V_vror_VR(hvx_vmem(tile + 256), 32);
++    HVX_Vector v_sc_w = hvx_unpack_u8_to_u32_linear(v_sc_b);
++    *v_ls0 = Q6_Vw_vadd_VwVw(Q6_Vw_vasl_VwR(Q6_V_vand_VV(v_sc_w, Q6_V_vsplat_R(0xF)), 1), v_one);
++    *v_ls1 = Q6_Vw_vadd_VwVw(Q6_Vw_vasl_VwR(Q6_Vuw_vlsr_VuwR(v_sc_w, 4), 1), v_one);
++}
++static inline HVX_Vector iq2s_gather_d(const uint8_t * restrict sb) {
++    const uint32_t padded = htp_tensor_get_tile_padded_size(HTP_TYPE_IQ2_S);
++    HVX_Vector v_dd = Q6_V_vzero();
++    #pragma unroll
++    for (int j = 0; j < IQ2XXS_TILES_PER_SB; j++) {
++        HVX_Vector v = Q6_V_vror_VR(hvx_vmem(sb + j * padded + 256), 64);
++        v_dd = Q6_V_vmux_QVV(Q6_Q_vsetq_R(IQ2XXS_D_SLICE_BYTES * j), v_dd,
++                             Q6_V_vror_VR(v, (VLEN - IQ2XXS_D_SLICE_BYTES * j) & (VLEN - 1)));
++    }
++    return v_dd;
++}
++
++// ==================== IQ3_XXS HVX Gather + Decode ====================
++#define IQ3XXS_D_SCALE     0.25f
++#define IQ3XXS_D_SCALE_F16 0x3400  // 0.25 as fp16 bits
++
++static inline HVX_Vector * iq3xxs_tile_scratch(const uint8_t * tile) {
++    return (HVX_Vector *) (tile + htp_tensor_get_tile_padded_size(HTP_TYPE_IQ3_XXS) - HTP_TENSOR_TILE_SCRATCH_IQ3_XXS);
++}
++static inline HVX_Vector iq3xxs_gather_issue(const uint8_t * restrict tile) {
++    HVX_Vector * restrict v_scr = iq3xxs_tile_scratch(tile);
++    const uint8_t *  grid   = iq2xxs_vtcm_lut + HTP_IQ3XXS_GRID_OFF;
++    const HVX_Vector v_lane = hvx_vmem(iq2xxs_vtcm_lut + HTP_IQ3XXS_NIBBLE_BYTES);
++    const HVX_Vector v_m0   = Q6_V_vsplat_R(0x000000FF);
++    const HVX_Vector v_m1   = Q6_V_vsplat_R(0x0000FF00);
++    HVX_VectorPair p  = Q6_W_vdeal_VVR(hvx_vmem(tile + VLEN), hvx_vmem(tile), -4);
++    HVX_Vector v0 = Q6_V_lo_W(p); // bytes g0,g1,g2,g3
++    HVX_Vector v1 = Q6_V_hi_W(p); // bytes g4,g5,g6,g7
++    HVX_Vector g01 = Q6_V_vor_VV(Q6_V_vand_VV(v0, v_m0), Q6_Vw_vasl_VwR(Q6_V_vand_VV(v0, v_m1), 8));
++    HVX_Vector v0h = Q6_Vuw_vlsr_VuwR(v0, 16);
++    HVX_Vector g23 = Q6_V_vor_VV(Q6_V_vand_VV(v0h, v_m0), Q6_Vw_vasl_VwR(Q6_V_vand_VV(v0h, v_m1), 8));
++    HVX_Vector g45 = Q6_V_vor_VV(Q6_V_vand_VV(v1, v_m0), Q6_Vw_vasl_VwR(Q6_V_vand_VV(v1, v_m1), 8));
++    HVX_Vector v1h = Q6_Vuw_vlsr_VuwR(v1, 16);
++    HVX_Vector g67 = Q6_V_vor_VV(Q6_V_vand_VV(v1h, v_m0), Q6_Vw_vasl_VwR(Q6_V_vand_VV(v1h, v_m1), 8));
++
++    Q6_vgather_ARMVh(&v_scr[0], (size_t) grid, HTP_IQ3XXS_GRID_REGION - 1, Q6_Vh_vadd_VhVh(Q6_Vh_vasl_VhR(g01, 1), v_lane));
++    Q6_vgather_ARMVh(&v_scr[1], (size_t) grid, HTP_IQ3XXS_GRID_REGION - 1, Q6_Vh_vadd_VhVh(Q6_Vh_vasl_VhR(g23, 1), v_lane));
++    Q6_vgather_ARMVh(&v_scr[2], (size_t) grid, HTP_IQ3XXS_GRID_REGION - 1, Q6_Vh_vadd_VhVh(Q6_Vh_vasl_VhR(g45, 1), v_lane));
++    Q6_vgather_ARMVh(&v_scr[3], (size_t) grid, HTP_IQ3XXS_GRID_REGION - 1, Q6_Vh_vadd_VhVh(Q6_Vh_vasl_VhR(g67, 1), v_lane));
++    return hvx_vmem(tile + 256); // aux32 (4x 7-bit signs + 4-bit scale)
++}
++static inline void iq3xxs_gather_wait(const uint8_t * restrict tile, HVX_Vector * restrict v_c) {
++    HVX_Vector * restrict v_scr = iq3xxs_tile_scratch(tile);
++    hvx_gather_sync(&v_scr[3]);
++    v_c[0] = v_scr[0]; v_c[1] = v_scr[1]; v_c[2] = v_scr[2]; v_c[3] = v_scr[3];
++}
++static inline void iq3xxs_decode_expand(const HVX_Vector * restrict v_c, HVX_Vector v_sgn, HVX_Vector * restrict v_w, HVX_Vector * restrict v_ls) {
++    const HVX_Vector v_zero     = Q6_V_vzero();
++    const HVX_Vector v_one      = Q6_V_vsplat_R(1);
++    const HVX_Vector v_sgn_mask = Q6_V_vsplat_R(IQ2XXS_SIGN_MASK);
++    const HVX_Vector v_iq3_lut  = hvx_vmem(iq2xxs_vtcm_lut);
++    const HVX_Vector v_m0f      = Q6_Vb_vsplat_R(0x0F);
++    #pragma unroll
++    for (int l = 0; l < 4; l++) {
++        HVX_Vector v_s7  = Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(v_sgn, IQ2XXS_SIGN_BITS * l), v_sgn_mask);
++        HVX_Vector v_t   = Q6_Vh_vpopcount_Vh(v_s7);
++        HVX_Vector v_s   = Q6_V_vor_VV(v_s7, Q6_Vw_vasl_VwR(Q6_V_vand_VV(v_t, v_one), IQ2XXS_PARITY_SHIFT));
++        HVX_Vector v_s16 = Q6_V_vor_VV(v_s, Q6_Vw_vasl_VwR(v_s, 8));
++        HVX_Vector v_rep = Q6_V_vor_VV(v_s16, Q6_Vw_vasl_VwR(v_s16, 16));
++        HVX_VectorPred q_lo = Q6_Q_vand_VR(v_rep, IQ2XXS_SIGN_PRED_LO);
++        HVX_VectorPred q_hi = Q6_Q_vand_VR(v_rep, IQ2XXS_SIGN_PRED_HI);
++
++        // 5-instruction HVX nibble->magnitude unpack (vs 20 instructions):
++        // v_cl bytes = [c0|c1<<4, c2|c3<<4, c4|c5<<4, c6|c7<<4] per 32-bit lane!
++        HVX_Vector v_cl = v_c[l];
++        HVX_Vector v_ev = Q6_Vb_vlut32_VbVbI(Q6_V_vand_VV(v_cl, v_m0f), v_iq3_lut, 0); // [g0, g2, g4, g6]
++        HVX_Vector v_od = Q6_Vb_vlut32_VbVbI(Q6_Vub_vlsr_VubR(v_cl, 4), v_iq3_lut, 0); // [g1, g3, g5, g7]
++        HVX_VectorPair p_sh = Q6_W_vshuff_VVR(v_od, v_ev, -1); // lo=[r0..15: g0..g7], hi=[r16..31: g0..g7]
++        HVX_VectorPair p_dl = Q6_W_vdeal_VVR(Q6_V_hi_W(p_sh), Q6_V_lo_W(p_sh), -4); // lo=[r0..31: g0..3], hi=[r0..31: g4..7]
++        HVX_Vector v_g0 = Q6_V_lo_W(p_dl);
++        HVX_Vector v_g1 = Q6_V_hi_W(p_dl);
++        v_w[2 * l + 0] = Q6_V_vmux_QVV(q_lo, Q6_Vb_vsub_VbVb(v_zero, v_g0), v_g0);
++        v_w[2 * l + 1] = Q6_V_vmux_QVV(q_hi, Q6_Vb_vsub_VbVb(v_zero, v_g1), v_g1);
++    }
++    *v_ls = Q6_Vw_vadd_VwVw(Q6_Vw_vasl_VwR(Q6_Vuw_vlsr_VuwR(v_sgn, IQ2XXS_SCALE_SHIFT), 1), v_one);
++}
++static inline HVX_Vector iq3xxs_gather_d(const uint8_t * restrict sb) {
++    const uint32_t padded = htp_tensor_get_tile_padded_size(HTP_TYPE_IQ3_XXS);
++    HVX_Vector v_dd = Q6_V_vzero();
++    #pragma unroll
++    for (int j = 0; j < IQ2XXS_TILES_PER_SB; j++) {
++        HVX_Vector v = hvx_vmem(sb + j * padded + 384);
++        v_dd = Q6_V_vmux_QVV(Q6_Q_vsetq_R(IQ2XXS_D_SLICE_BYTES * j), v_dd,
++                             Q6_V_vror_VR(v, (VLEN - IQ2XXS_D_SLICE_BYTES * j) & (VLEN - 1)));
++    }
++    return v_dd;
++}
++
+ #define NVFP4_SCALE_OFF           512         // UE4M3 scales after the 32 rows x 16 B of quants
+ #define NVFP4_UE4M3_MASK          0x7F        // code bits; 0x7F is the NaN code, decoded as 0
+ #define NVFP4_UE4M3_MIN_NORMAL    0x08        // exponent field 1
+diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.c b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+index cff725007..0f3071afd 100644
+--- a/ggml/src/ggml-hexagon/htp/matmul-ops.c
++++ b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+@@ -36,13 +36,57 @@ const uint8_t __attribute__((aligned(VLEN))) kvalues_mxfp4_lut[] = {
+ };
+ 
+ #include "iq2xxs-tables.h"
++#include "iq-extra-tables.h"
+ 
+ const uint8_t * iq2xxs_vtcm_lut;
+ 
+ _Static_assert((HTP_IQ2XXS_GRID_COPIES & (HTP_IQ2XXS_GRID_COPIES - 1)) == 0, "grid copies must be a power of 2");
+ 
+ // VTCM layout: nibble table, per-lane grid copy offsets, then HTP_IQ2XXS_GRID_COPIES skewed grid copies
++static void iq_lut_copy_generic(uint8_t * restrict lut, const uint8_t * restrict tbl,
++                                uint32_t grid_bytes, uint32_t grid_copies, uint32_t grid_stride, uint32_t grid_off) {
++    uint16_t __attribute__((aligned(VLEN))) lane_off[64];
++    for (uint32_t h = 0; h < 64; h++) {
++        lane_off[h] = (uint16_t) ((h & (grid_copies - 1u)) * grid_stride);
++    }
++    hvx_vmem(lut) = hvx_vmem(tbl);
++    hvx_vmem(lut + VLEN) = hvx_vmem(lane_off);
++    const uint32_t n_vecs = grid_bytes / VLEN;
++    for (uint32_t i = 0; i < n_vecs; i++) {
++        const HVX_Vector vg = hvx_vmem(tbl + VLEN + i * VLEN);
++        for (uint32_t c = 0; c < grid_copies; c++) {
++            hvx_vmemu(lut + grid_off + c * grid_stride + i * VLEN) = vg;
++        }
++    }
++    iq2xxs_vtcm_lut = lut;
++}
++
++static const uint8_t * iq_lut_cached_addr = NULL;
++static int             iq_lut_cached_type = -1;
++
++void iq_lut_cache_invalidate(void) {
++    iq_lut_cached_addr = NULL;
++    iq_lut_cached_type = -1;
++}
++
++void iq_lut_copy_for_type(uint8_t * restrict lut, int wtype) {
++    if (iq_lut_cached_addr == lut && iq_lut_cached_type == wtype) {
++        iq2xxs_vtcm_lut = lut;
++        return;
++    }
++    iq_lut_cached_addr = lut;
++    iq_lut_cached_type = wtype;
++    switch (wtype) {
++        case HTP_TYPE_IQ2_XXS: iq_lut_copy_generic(lut, htp_iq2xxs_lut, HTP_IQ2XXS_GRID_BYTES, HTP_IQ2XXS_GRID_COPIES, HTP_IQ2XXS_GRID_STRIDE, HTP_IQ2XXS_GRID_OFF); break;
++        case HTP_TYPE_IQ2_XS:  iq_lut_copy_generic(lut, htp_iq2xs_lut,  HTP_IQ2XS_GRID_BYTES,  HTP_IQ2XS_GRID_COPIES,  HTP_IQ2XS_GRID_STRIDE,  HTP_IQ2XS_GRID_OFF);  break;
++        case HTP_TYPE_IQ2_S:   iq_lut_copy_generic(lut, htp_iq2s_lut,   HTP_IQ2S_GRID_BYTES,   HTP_IQ2S_GRID_COPIES,   HTP_IQ2S_GRID_STRIDE,   HTP_IQ2S_GRID_OFF);   break;
++        case HTP_TYPE_IQ3_XXS: iq_lut_copy_generic(lut, htp_iq3xxs_lut, HTP_IQ3XXS_GRID_BYTES, HTP_IQ3XXS_GRID_COPIES, HTP_IQ3XXS_GRID_STRIDE, HTP_IQ3XXS_GRID_OFF); break;
++        default: break;
++    }
++}
++
+ void iq2xxs_lut_copy(uint8_t * restrict lut) {
++    iq_lut_cache_invalidate();
+     uint16_t __attribute__((aligned(VLEN))) lane_off[HTP_IQ2XXS_LANE_OFF_BYTES / sizeof(uint16_t)];
+     for (uint32_t h = 0; h < HTP_IQ2XXS_LANE_OFF_BYTES / sizeof(uint16_t); h++) {
+         lane_off[h] = (h & (HTP_IQ2XXS_GRID_COPIES - 1)) * HTP_IQ2XXS_GRID_STRIDE;
+@@ -909,6 +953,7 @@ int op_matmul(struct htp_ops_context * octx) {
+ }
+ 
+ static int hmx_mm_op_matmul_id(struct htp_ops_context * octx, const struct htp_mmid_mapping * map) {
++    iq_lut_cache_invalidate();
+     htp_matmul_tensors_preamble;
+     const struct htp_mm_kernel_params * kparams = (const struct htp_mm_kernel_params *) octx->kernel_params;
+     const int n_as = ne02;
+@@ -1013,6 +1058,7 @@ static int hmx_mm_op_matmul_id(struct htp_ops_context * octx, const struct htp_m
+ }
+ 
+ static int hmx_mm_op_matmul_id_nx(struct htp_ops_context * octx, const struct htp_mmid_mapping * map) {
++    iq_lut_cache_invalidate();
+     const struct htp_mm_kernel_params * kparams = (const struct htp_mm_kernel_params *) octx->kernel_params;
+     const uint32_t n_weights = kparams->n_weights;
+     const struct htp_tensor * restrict src0 = octx->src[0];
+diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.h b/ggml/src/ggml-hexagon/htp/matmul-ops.h
+index 3d4783758..340061cc6 100644
+--- a/ggml/src/ggml-hexagon/htp/matmul-ops.h
++++ b/ggml/src/ggml-hexagon/htp/matmul-ops.h
+@@ -97,6 +97,9 @@ static inline bool htp_is_hmx_w8a8_weight_type(int wtype) {
+ static inline uint32_t htp_hmx_w8a8_min_k(int wtype) {
+     switch (wtype) {
+         case HTP_TYPE_IQ2_XXS:
++        case HTP_TYPE_IQ2_XS:
++        case HTP_TYPE_IQ2_S:
++        case HTP_TYPE_IQ3_XXS:
+         case HTP_TYPE_Q2_K:
+         case HTP_TYPE_Q3_K:
+         case HTP_TYPE_Q4_K:
+@@ -413,7 +416,11 @@ static inline void htp_mm_hmx_get_batched_chunk_costs(
+ }
+ 
+ static inline size_t htp_mm_hmx_lut_bytes(int wtype) {
+-    return (wtype == HTP_TYPE_IQ2_XXS) ? hex_align_up(HTP_IQ2XXS_LUT_BYTES, HTP_MM_HMX_TILE_SIZE) : 0;
++    if (wtype == HTP_TYPE_IQ2_XXS) return hex_align_up(HTP_IQ2XXS_LUT_BYTES, HTP_MM_HMX_TILE_SIZE);
++    if (wtype == HTP_TYPE_IQ2_XS)  return hex_align_up(HTP_IQ2XS_LUT_BYTES,  HTP_MM_HMX_TILE_SIZE);
++    if (wtype == HTP_TYPE_IQ2_S)   return hex_align_up(HTP_IQ2S_LUT_BYTES,   HTP_MM_HMX_TILE_SIZE);
++    if (wtype == HTP_TYPE_IQ3_XXS) return hex_align_up(HTP_IQ3XXS_LUT_BYTES, HTP_MM_HMX_TILE_SIZE);
++    return 0;
+ }
+ 
+ static inline size_t htp_mm_hmx_get_2d_overhead(int wtype, bool pipeline, bool is_matmul_id) {
+@@ -485,6 +492,7 @@ struct htp_mm_hvx_vtcm_layout {
+     size_t dst_bytes;
+     size_t act_raw_bytes;
+     size_t lut_bytes;
++    int    lut_type;
+ 
+     size_t total_bytes;
+ };
+@@ -634,6 +642,8 @@ static inline void htp_mm_hmx_vtcm_layout_build_core(
+         // Group A: Scales and activation tiles (must not overlap with Group B or C)
+         size_t off_group_a = 0;
+         VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_a, off_scales, HTP_MM_HMX_TILE_SIZE, !is_w8a8);
++        L->lut_bytes = htp_mm_hmx_lut_bytes(wtype);
++        VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_a, off_lut, L->lut_bytes, L->lut_bytes > 0);
+         VTCM_LAYOUT_ALLOC(off_group_a, off_act, act_area_size);
+         VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_a, off_act_scales, act_scales_size, act_scales_size > 0);
+         VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_a, off_bias, hex_align_up(bias_size, HTP_MM_HMX_TILE_SIZE), bias_size > 0);
+@@ -696,8 +706,7 @@ static inline void htp_mm_hmx_vtcm_layout_build_core(
+ 
+         off = off_group_a + hex_smax(group_b_size, group_c_size);
+ 
+-        L->lut_bytes = htp_mm_hmx_lut_bytes(wtype);
+-        VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_lut, L->lut_bytes, L->lut_bytes > 0);
++
+     }
+ 
+     L->total_bytes = off;
+@@ -798,7 +807,7 @@ static inline void htp_mm_hvx_vtcm_layout_build_ex(
+     const size_t scale_sz = scale_size > 0 ? htp_mm_round_up(scale_size, 128) : 0;
+     size_t dst_sz     = 0;
+     size_t act_raw_sz = 0;
+-    const size_t lut_sz = (wtype == HTP_TYPE_IQ2_XXS) ? HTP_IQ2XXS_LUT_BYTES : 0;
++    const size_t lut_sz = (wtype == HTP_TYPE_IQ2_XXS) ? HTP_IQ2XXS_LUT_BYTES : (wtype == HTP_TYPE_IQ2_XS) ? HTP_IQ2XS_LUT_BYTES : (wtype == HTP_TYPE_IQ2_S) ? HTP_IQ2S_LUT_BYTES : (wtype == HTP_TYPE_IQ3_XXS) ? HTP_IQ3XXS_LUT_BYTES : 0;
+ 
+     if (is_fused_nx) {
+         uint32_t aligned_tile_size = htp_tensor_get_tile_padded_size(wtype);
+@@ -909,6 +918,7 @@ static inline void htp_mm_hvx_vtcm_layout_build_ex(
+     L->dst_bytes     = dst_sz;
+     L->act_raw_bytes = act_raw_sz;
+     L->lut_bytes     = lut_sz;
++    L->lut_type      = wtype;
+     L->total_bytes   = off_group_a + hex_smax(group_b_size, group_c_size);
+ }
+ 
