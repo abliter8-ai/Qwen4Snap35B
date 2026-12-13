@@ -3080,6 +3080,14 @@ extern "C" {
     GGML_API struct ggml_cplan ggml_graph_plan   (const struct ggml_cgraph * cgraph, int n_threads /*= GGML_DEFAULT_N_THREADS*/);
     GGML_API enum ggml_status  ggml_graph_compute(      struct ggml_cgraph * cgraph, struct ggml_cplan * cplan);
 
+    // IP-540: NPU product coprocessor client (scripts/ip540 in the fleet repository)
+    GGML_API int ggml_ip540_enabled(void);
+    GGML_API int ggml_ip540_want(const char * name);
+    GGML_API int ggml_ip540_add_weight(const struct ggml_tensor * t);
+    GGML_API int ggml_ip540_commit(void);
+    GGML_API int ggml_ip540_hot_add(const struct ggml_tensor * up, const struct ggml_tensor * gate, const struct ggml_tensor * down,
+                                    const int * experts, int n, int want_type);
+
     // Copy host memory ranges in parallel with the thread team and CPU placement of the last
     // ggml_graph_compute call. Call from the thread that runs ggml_graph_compute.
     // Returns false (nothing copied) if no such team exists (no OpenMP, or a single thread).

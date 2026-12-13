@@ -5817,6 +5817,59 @@ static bool llm_load_tensors(
                 ml.expert_tensor_index.deferred_bytes / 1024.0 / 1024.0 / 1024.0);
     }
 
+    // IP-540: the NPU coprocessor gets its weights before -rtr changes their layout
+    if (!dry_run && ggml_ip540_enabled()) {
+        int n_sent = 0;
+        for (auto & it : model.tensors_by_name) {
+            if (ggml_ip540_want(it.first.c_str()) && it.second->data && ggml_backend_buffer_is_host(it.second->buffer)) {
+                n_sent += ggml_ip540_add_weight(it.second);
+            }
+        }
+        if (const char * hot_file = getenv("IP540_HOT_FILE")) {
+            const double hot_mb = getenv("IP540_HOT_MB") ? atof(getenv("IP540_HOT_MB")) : 1000.0;
+            const int hot_max_k = getenv("IP540_HOT_MAX_K") ? atoi(getenv("IP540_HOT_MAX_K")) : 64;
+            const bool q4 = getenv("IP540_HOT_TYPE") && std::string(getenv("IP540_HOT_TYPE")) == "q4_0";
+            struct hot_row { std::string name; int expert; unsigned long long n; };
+            std::vector<hot_row> rows;
+            if (FILE * f = fopen(hot_file, "r")) {
+                char name[256]; int e; unsigned long long n;
+                while (fscanf(f, "%255s %d %llu", name, &e, &n) == 3) rows.push_back({name, e, n});
+                fclose(f);
+            }
+            std::stable_sort(rows.begin(), rows.end(), [](const hot_row & x, const hot_row & y) { return x.n > y.n; });
+            std::map<std::string, ggml_tensor *> by_name;
+            for (auto & it : model.tensors_by_name) by_name[it.first] = it.second;
+            std::map<std::string, std::vector<int>> pick;
+            double used = 0;
+            for (auto & r : rows) {
+                if (r.n == 0) break;
+                auto d = by_name.find(r.name);
+                if (d == by_name.end() || !d->second->data || !ggml_backend_buffer_is_host(d->second->buffer)) continue;
+                const double mb = 3.0 * d->second->ne[0] * d->second->ne[1] * (q4 ? 0.5625 : 1.0625) / 1048576.0;
+                auto & v = pick[r.name];
+                if ((int) v.size() >= hot_max_k) continue;
+                if (used + mb > hot_mb) break;
+                v.push_back(r.expert);
+                used += mb;
+            }
+            int n_layers = 0, n_hot = 0;
+            for (auto & it : pick) {
+                const std::string base = it.first.substr(0, it.first.find("ffn_down_exps"));
+                auto up = by_name.find(base + "ffn_up_exps.weight"), gate = by_name.find(base + "ffn_gate_exps.weight");
+                if (up == by_name.end() || gate == by_name.end()) continue;
+                std::sort(it.second.begin(), it.second.end());
+                if (ggml_ip540_hot_add(up->second, gate->second, by_name[it.first], it.second.data(), (int) it.second.size(),
+                                       q4 ? (int) GGML_TYPE_Q4_0 : (int) GGML_TYPE_Q8_0)) {
+                    n_layers++;
+                    n_hot += (int) it.second.size();
+                }
+            }
+            LLAMA_LOG_INFO("%s: IP-540 hot experts: %d experts in %d layers sent (%.0f MB as %s) from %s\n", __func__, n_hot, n_layers, used, q4 ? "q4_0" : "q8_0", hot_file);
+        }
+        const int n_npu = ggml_ip540_commit();
+        LLAMA_LOG_INFO("%s: IP-540 NPU coprocessor: %d weights sent, %d on the NPU\n", __func__, n_sent, n_npu);
+    }
+
     // Skipped aliases inside; result always prints with -rtr to expose lost flags.
     if (ml.repack_tensors) {
         int n_repacked = 0;
