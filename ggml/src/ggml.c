@@ -31664,6 +31664,12 @@ struct ip540_group {
     // IP-549 step 12: tensors of the group that live in the NPU data buffer for this graph (no copy)
     int zc_x;
     int8_t zc_y[IP540_MAX_GROUP];
+    // IP-549 step 20: sent at its product node, its reply read at its first reader (wait_at)
+    int async;
+    int a_state;                        // 0 not sent, 1 sent, 2 reply read, -1 failed
+    int next_i0;                        // node from which the group's region can be written again
+    int wait_at;
+    int64_t t_send_a;
 };
 
 struct ip549_patch { struct ggml_tensor * t; void * old; };
@@ -31676,6 +31682,11 @@ struct ip540_plan {
     int32_t * grp;
     struct ip540_group * groups;
     int n_groups;
+    int zc_ok;                          // IP-549 step 20: the region plan of step 12 gave every group its region
+    int32_t * wait_head;                // per node: the first asynchronous group whose first reader is that node, or -1
+    int32_t * wait_next;                // per group: the next group with the same first reader
+    uint8_t * waited;                   // per thread and group: this thread has read the group's reply
+    int n_th;
 };
 
 #ifdef IP540_CLIENT
@@ -31723,6 +31734,10 @@ static uint64_t g_split_runs = 0, g_split_tok_cpu = 0, g_split_tok_npu = 0;
 // IP-549 step 12: tensors of a planned graph in the NPU data buffer
 static int      g_zc = -1;                         // IP549_ZC
 static size_t   g_zc_region = (size_t) 57 << 20;   // IP549_ZC_MB: one region for a group of products
+static int      g_async = -1;                      // IP-549 step 20: IP549_ASYNC=1
+static int      g_async_early = 10;                // IP549_ASYNC_EARLY: nodes before the first reader (fusions reach 9 ahead)
+static uint64_t g_async_groups = 0, g_async_fail = 0;
+static double   g_async_wait_ms = 0;               // time thread 0 waited for replies at the readers
 static int      g_zc_regions = 3;                  // IP549_ZC_REGIONS: regions that the groups of a coprocessor use in turn
 static uint64_t g_zc_plans = 0, g_zc_bytes = 0, g_zc_copy_bytes = 0;
 // IP-549 step 13: dispatch log
@@ -31818,6 +31833,10 @@ static void ip540_report(void) {
     if (g_npu_runs) {
         fprintf(stderr, "ip540: %llu dispatches, %llu products, mean %.2f ms per dispatch (coprocessor %.2f ms)\n",
                 (unsigned long long) g_npu_runs, (unsigned long long) g_npu_products, g_npu_ms / g_npu_runs, g_npu_dsp_ms / g_npu_runs);
+    }
+    if (g_async_groups) {
+        fprintf(stderr, "ip549: %llu asynchronous groups, %.1f ms waited at their readers in all, %llu failed\n",
+                (unsigned long long) g_async_groups, g_async_wait_ms, (unsigned long long) g_async_fail);
     }
     if (g_zc_plans) {
         fprintf(stderr, "ip549: tensors in the NPU buffer: %llu blocks, %.0f MB not copied and %.0f MB copied for each block\n",
@@ -32194,6 +32213,7 @@ static void ip549_zc_plan(struct ip540_plan * plan, const struct ggml_cgraph * c
             n_tensors += g->zc_y[i];
         }
         for (int i = 0; i <= g->n; i++) g->off[i] = off[(size_t) gi * (IP540_MAX_GROUP + 1) + i];
+        g->next_i0 = next_i0[gi];
     }
     // a tensor that is the input of one group and the output of another keeps one home: the output wins (the input is copied)
     for (int gi = 0; gi < G; gi++) {
@@ -32257,6 +32277,7 @@ static void ip549_zc_plan(struct ip540_plan * plan, const struct ggml_cgraph * c
         }
         free(seen);
     }
+    plan->zc_ok = 1;
     g_zc_plans++; g_zc_bytes += bytes; g_zc_copy_bytes += copied;
     if (getenv("IP549_PLAN_DUMP") && g_zc_plans == 1) {
         fprintf(stderr, "ip549-zc: %d groups, %d tensors in the NPU buffer: %.0f MB not copied, %.0f MB copied, %d data pointers changed\n",
@@ -32272,6 +32293,160 @@ static void ip549_zc_plan(struct ip540_plan * plan, const struct ggml_cgraph * c
         }
     }
     free(moved); free(old_root); free(off); free(next_i0); free(prev_i0); free(cand);
+}
+
+static int ggml_compute_forward_mul_mat(const struct ggml_compute_params * params, struct ggml_tensor * dst, const struct ggml_cgraph * cgraph, int node_n);
+
+// IP-549 step 20: replies of asynchronous groups, in the order of the sends, for each coprocessor
+#define IP549_AQ 32
+static int g_aq[IP549_MAX_SESS][IP549_AQ];
+static int g_aq_h[IP549_MAX_SESS], g_aq_n[IP549_MAX_SESS];
+static struct ip540_plan * g_aq_plan = NULL;
+
+// Thread 0: reads the replies on coprocessor c until the reply of group gi is read (gi < 0: every pending reply).
+static void ip549_async_drain(int c, int gi) {
+    while (g_aq_n[c] > 0 && g_aq_plan) {
+        const int h = g_aq[c][g_aq_h[c]];
+        struct ip540_group * g = &g_aq_plan->groups[h];
+        struct ip540_msg m;
+        ssize_t r;
+        do { r = recv(g_npu_fds[c], &m, sizeof(m), 0); } while (r < 0 && errno == EINTR);
+        g_aq_h[c] = (g_aq_h[c] + 1) % IP549_AQ;
+        g_aq_n[c]--;
+        if (r == (ssize_t) sizeof(m) && m.status >= 0) {
+            g->a_state = 2;
+            g_npu_runs++;
+            g_npu_products += (uint64_t) g->n;
+            g_npu_dsp_ms += m.t[3];
+            g_npu_ms += (ggml_time_us() - g->t_send_a) / 1e3;
+            ip549_dlog("dense", g->sess, g->node[0]->src[0]->name, g->n_tokens, g->t_send_a, m.t[3]);
+        } else {
+            g->a_state = -1;
+            g_async_fail++;
+            pthread_mutex_lock(&g_npu_mutex);
+            ip540_off("dispatch failed");
+            pthread_mutex_unlock(&g_npu_mutex);
+        }
+        if (h == gi) return;
+    }
+}
+
+static void ip549_async_drain_all(void) {
+    for (int c = 0; c < IP549_MAX_SESS; c++) if (g_aq_n[c] > 0) ip549_async_drain(c, -1);
+}
+
+// The first reader of each group's outputs; a group whose reader comes before its region can be written again goes
+// asynchronous.
+static void ip549_async_plan(struct ip540_plan * plan, const struct ggml_cgraph * cgraph) {
+    if (g_async < 0) {
+        const char * e = getenv("IP549_ASYNC"); g_async = e && e[0] == '1';
+        e = getenv("IP549_ASYNC_EARLY"); if (e) g_async_early = atoi(e);
+    }
+    if (!g_async || !plan || !plan->mt) return;
+    if (!plan->zc_ok) {
+        static int said = 0;
+        if (!said && getenv("IP549_ASYNC_DEBUG")) { said = 1; fprintf(stderr, "ip549-async: a plan without the region plan of step 12 (%d groups): no asynchronous groups\n", plan->n_groups); }
+        return;
+    }
+    const int G = plan->n_groups, N = cgraph->n_nodes;
+    const int cap = 4 * G * (IP540_MAX_GROUP + 1) + 64;
+    struct ip549_cand * outs = calloc((size_t) cap, sizeof(*outs));
+    int * first = malloc(sizeof(int) * (size_t) G);
+    plan->wait_head = malloc(sizeof(int32_t) * (size_t) N);
+    plan->wait_next = malloc(sizeof(int32_t) * (size_t) G);
+    plan->n_th = 64;
+    plan->waited = calloc((size_t) G * plan->n_th, 1);
+    if (!outs || !first || !plan->wait_head || !plan->wait_next || !plan->waited) {
+        free(outs); free(first); free(plan->wait_head); free(plan->wait_next); free(plan->waited);
+        plan->wait_head = NULL; plan->wait_next = NULL; plan->waited = NULL; return;
+    }
+    for (int j = 0; j < N; j++) plan->wait_head[j] = -1;
+    for (int gi = 0; gi < G; gi++) {
+        first[gi] = N;
+        plan->wait_next[gi] = -1;
+        for (int i = 0; i < plan->groups[gi].n; i++) ip549_cand_add(outs, cap, plan->groups[gi].node[i], gi);
+    }
+    for (int j = 0; j < N; j++) {
+        const struct ggml_tensor * node = cgraph->nodes[j];
+        // views, reshapes and permutes read no data; their readers resolve through them to the output
+        if (ggml_is_noop((struct ggml_tensor *) node)) continue;
+        for (int k = 0; k < GGML_MAX_SRC; k++) {
+            if (!node->src[k]) continue;
+            const int ci = ip549_cand_find(outs, cap, ip549_root(node->src[k]));
+            if (ci < 0) continue;
+            const int gi = outs[ci].def;
+            if (j > plan->groups[gi].i0 && j < first[gi]) first[gi] = j;
+        }
+    }
+    int n_noreader = 0, n_late = 0, n_noown = 0, n_async = 0;
+    for (int gi = 0; gi < G; gi++) {
+        struct ip540_group * g = &plan->groups[gi];
+        g->async = 0;
+        if (first[gi] >= N || g->n_cpu > 0) { n_noreader++; continue; }
+        if (first[gi] >= g->next_i0) { n_late++; continue; }
+        // The engine computes some runs of nodes in one call (fused operations, e.g. the router's softmax, top-k and
+        // gathers; the longest reaches 9 nodes ahead), and the wait is checked only at the first node of a run: read the
+        // reply IP549_ASYNC_EARLY nodes (default 10) before the first reader.
+        const int w = first[gi] - g_async_early > g->i0 + 1 ? first[gi] - g_async_early : g->i0 + 1;
+        // only worth it when the cores have work of their own before that node
+        int own = 0;
+        for (int j = g->i0 + 1; j < w; j++) {
+            if (ggml_is_noop(cgraph->nodes[j]) || (plan->kind[j] && plan->grp[j] == gi)) continue;
+            own++;
+        }
+        if (own == 0) { n_noown++; continue; }
+        g->async = 1;
+        g->wait_at = first[gi];
+        plan->wait_next[gi] = plan->wait_head[first[gi]];
+        plan->wait_head[first[gi]] = gi;
+        n_async++;
+    }
+    static int dbg = -1;
+    if (dbg < 0) { const char * e = getenv("IP549_ASYNC_DEBUG"); dbg = e && e[0] == '1' ? 3 : 0; }
+    if (dbg > 0) {
+        dbg--;
+        fprintf(stderr, "ip549-async: plan of %d nodes, %d groups: %d asynchronous, %d without a reader, %d read after their region is reused, %d without own work before the reader\n",
+                N, G, n_async, n_noreader, n_late, n_noown);
+    }
+    free(outs); free(first);
+}
+
+// Every thread, at a node where asynchronous groups are read: thread 0 reads the replies, the threads copy the outputs
+// that are not in the buffer; a failed group is computed on the cores from its input copy in its region.
+static void ip549_async_wait(const struct ggml_compute_params * params, struct ggml_compute_state * state, const int * list, int n_list) {
+    struct ip540_plan * plan = params->shared->npu_plan;
+    const int ith = params->ith, nth = params->nth;
+    if (ith == 0) {
+        const int64_t t0 = ggml_time_us();
+        for (int k = 0; k < n_list; k++) {
+            if (plan->groups[list[k]].a_state == 1) ip549_async_drain(plan->groups[list[k]].sess, list[k]);
+        }
+        g_async_wait_ms += (ggml_time_us() - t0) / 1e3;
+    }
+    ggml_barrier(params->shared);
+    for (int k = 0; k < n_list; k++) {
+        struct ip540_group * g = &plan->groups[list[k]];
+        if (g->a_state == 2) {
+            for (int i = 0; i < g->n; i++) {
+                if (g->zc_y[i]) continue;
+                struct ggml_tensor * y = g->node[i];
+                const size_t rb = (size_t) y->ne[0] * sizeof(float);
+                const size_t t0 = (size_t) g->n_tokens * ith / nth, t1 = (size_t) g->n_tokens * (ith + 1) / nth;
+                if (t1 > t0) memcpy((char *) y->data + t0 * rb, g->base + g->off[1 + i] + t0 * rb, (t1 - t0) * rb);
+            }
+        } else if (g->a_state == -1) {
+            struct ggml_tensor xin = *g->x;
+            xin.data = g->base + g->off[0];
+            for (int i = 0; i < g->n; i++) {
+                struct ggml_tensor y = *g->node[i];
+                y.src[1] = &xin;
+                ggml_compute_forward_mul_mat(params, &y, NULL, 0);
+                ggml_barrier(params->shared);
+            }
+        }
+    }
+    ggml_barrier(params->shared);
+    (void) state;
 }
 
 static struct ip540_plan * ip540_make_plan(const struct ggml_cgraph * cgraph, size_t work_size) {
@@ -32365,6 +32540,7 @@ static struct ip540_plan * ip540_make_plan(const struct ggml_cgraph * cgraph, si
             if (e && atoi(e) > 0) g_zc_region = (size_t) atoi(e) << 20;
         }
         if (g_zc > 0 && !(g_split_pct > 0 || g_split_by)) ip549_zc_plan(plan, cgraph);
+        ip549_async_plan(plan, cgraph);
         if (g_split_pct > 0 || g_split_by) {
             size_t side = 0;
             for (int gi = 0; gi < plan->n_groups; gi++) {
@@ -32388,6 +32564,9 @@ static struct ip540_plan * ip540_make_plan(const struct ggml_cgraph * cgraph, si
 
 static void ip540_free_plan(struct ip540_plan * plan) {
     if (!plan) return;
+    ip549_async_drain_all();
+    if (g_aq_plan == plan) g_aq_plan = NULL;
+    free(plan->wait_head); free(plan->wait_next); free(plan->waited);
     for (int i = plan->n_patches - 1; i >= 0; i--) plan->patches[i].t->data = plan->patches[i].old;
     free(plan->patches);
     for (int gi = 0; gi < plan->n_groups; gi++) free(plan->groups[gi].ft);
@@ -32442,7 +32621,47 @@ static int ip549_node(const struct ggml_compute_params * params, struct ggml_com
     const int slot = plan->slot[node_n], ith = params->ith, nth = params->nth;
     struct ggml_tensor * node = cgraph->nodes[node_n];
     const int n_npu = g->n_tokens - g->n_cpu;
+    if (g->async) {
+        if (slot != 0) return g->a_state != 0;
+        if (!g->zc_x && g_npu_state > 0) {
+            const size_t xb = (size_t) g->cols * g->n_tokens * sizeof(float);
+            const size_t a = (xb * (size_t) ith / nth) & ~(size_t) 63, b = ith + 1 == nth ? xb : ((xb * (size_t) (ith + 1) / nth) & ~(size_t) 63);
+            if (b > a) memcpy(g->base + g->off[0] + a, (const char *) node->src[1]->data + a, b - a);
+        }
+        ggml_barrier(params->shared);
+        if (ith == 0) {
+            pthread_mutex_lock(&g_npu_mutex);
+            if (g_npu_state > 0) {
+                if (g_aq_n[g->sess] >= IP549_AQ) ip549_async_drain(g->sess, -1);
+                struct ip540_msg m;
+                memset(&m, 0, sizeof(m));
+                m.op = IP540_RUN;
+                m.d = g->sess > 0 || g_npu_io ? 1 : 0;
+                m.a = (uint32_t) g->n_tokens;
+                m.b = (uint32_t) g->cols;
+                m.c = (uint32_t) g->n;
+                for (int i = 0; i < g->n; i++) { m.ids[i] = g->wid[i]; m.off[1 + i] = g->off[1 + i]; }
+                m.off[0] = g->off[0];
+                g->t_send_a = ggml_time_us();
+                ssize_t r;
+                do { r = send(g_npu_fds[g->sess], &m, sizeof(m), MSG_NOSIGNAL); } while (r < 0 && errno == EINTR);
+                if (r == (ssize_t) sizeof(m)) {
+                    g_aq_plan = plan;
+                    g_aq[g->sess][(g_aq_h[g->sess] + g_aq_n[g->sess]) % IP549_AQ] = plan->grp[node_n];
+                    g_aq_n[g->sess]++;
+                    g->a_state = 1;
+                    g_async_groups++;
+                } else {
+                    ip540_off("dispatch failed");
+                }
+            }
+            pthread_mutex_unlock(&g_npu_mutex);
+        }
+        ggml_barrier(params->shared);
+        return g->a_state == 1;
+    }
     if (slot == 0) {
+        if (ith == 0) ip549_async_drain(g->sess, -1);
         const size_t xb = (size_t) g->cols * n_npu * sizeof(float);
         const size_t a = (xb * (size_t) ith / nth) & ~(size_t) 63, b = ith + 1 == nth ? xb : ((xb * (size_t) (ith + 1) / nth) & ~(size_t) 63);
         if (g_npu_state > 0 && b > a && !g->zc_x) memcpy(g->base + g->off[0] + a, (const char *) node->src[1]->data + a, b - a);
@@ -32716,6 +32935,7 @@ static void ip540_hot_send(void) {
     m.off[0] = g_hot_job.off_x; m.off[1] = g_hot_job.off_y; m.v = g_hot_job.off_ix;
     g_hot_job.t0 = t0;
     ssize_t r;
+    ip549_async_drain_all();
     do { r = send(g_hot_job.fd, &m, sizeof(m), MSG_NOSIGNAL); } while (r < 0 && errno == EINTR);
     g_hot_gather_ms += (ggml_time_us() - t0) / 1e3;
     if (r == (ssize_t) sizeof(m)) g_hot_job.state = 2;
@@ -32905,6 +33125,19 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 #endif
         int ip540_skip = 0;
 #ifdef IP540_CLIENT
+        // IP-549 step 20: before a node (the first of a fused run: runs reach 9 nodes ahead), read the replies of the
+        // asynchronous groups whose first reader is this node or one of the next 9; every thread decides alike
+        if (state->shared->npu_plan && state->shared->npu_plan->waited && state->ith < state->shared->npu_plan->n_th) {
+            struct ip540_plan * wp = state->shared->npu_plan;
+            int wl[32], nw = 0;
+            for (int r = node_n; r < cgraph->n_nodes && r <= node_n + 9 && nw < 32; r++) {
+                for (int gi = wp->wait_head[r]; gi >= 0 && nw < 32; gi = wp->wait_next[gi]) {
+                    uint8_t * f = &wp->waited[(size_t) state->ith * wp->n_groups + gi];
+                    if (!*f && wp->groups[gi].i0 < node_n) { *f = 1; wl[nw++] = gi; }
+                }
+            }
+            if (nw > 0) ip549_async_wait(&params, state, wl, nw);
+        }
         if (state->shared->npu_plan && state->shared->npu_plan->kind[node_n] && state->shared->npu_plan->mt) {
             ip540_skip = ip549_node(&params, state, cgraph, node_n);
         } else if (state->shared->npu_plan && state->shared->npu_plan->kind[node_n]) {

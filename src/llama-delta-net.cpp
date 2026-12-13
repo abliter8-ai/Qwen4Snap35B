@@ -600,6 +600,52 @@ ggml_tensor * delta_net::build_layer_attn_linear_core(ggml_context * ctx0, ggml_
         cur = llm_build_context::llm_build_norm(ctx0, input, hparams, norm, nullptr, LLM_NORM_RMS, cb, il);
     }
 
+    // IP-549 step 20: a prompt block in two halves, so that the NPU computes one half's products while the cores run
+    // the other half's recurrence (the products are asynchronous with IP549_ASYNC=1)
+    static const int ip549_rec_split = getenv("IP549_REC_SPLIT") ? atoi(getenv("IP549_REC_SPLIT")) : 0;
+    const bool ip549_per_step = save_per_step_states &&
+        ((il < (int) kv_self.ckpt.per_step_ssm.size() && !kv_self.ckpt.per_step_ssm[il].empty()) ||
+         (il < (int) kv_self.ckpt.per_step_conv.size() && !kv_self.ckpt.per_step_conv[il].empty()));
+    if (ip549_rec_split > 0 && n_tok >= ip549_rec_split && !ip549_per_step && !model.layers[il].ssm_in) {
+        const int64_t nA = n_tok / 2;
+        const int64_t nh[2] = { nA, n_tok - nA };
+        ggml_tensor * q_h[2], * z_h[2], * b_h[2], * g_h[2], * o_h[2];
+        for (int h = 0; h < 2; ++h) {
+            ggml_tensor * c = ggml_view_2d(ctx0, input, input->ne[0], nh[h], input->nb[1], (size_t) (h ? nA : 0) * input->nb[1]);
+            if (model.layers[il].attn_norm) {
+                auto norm = model.layers[il].attn_norm->extra ? ((ggml_split_tensor_t *)model.layers[il].attn_norm->extra)->splits[idx] : model.layers[il].attn_norm;
+                c = llm_build_context::llm_build_norm(ctx0, c, hparams, norm, nullptr, LLM_NORM_RMS, cb, il);
+            }
+            auto [q, z] = build_qkvz(lctx, ctx0, model.layers[il].wqkv, model.layers[il].wqkv_gate, model.layers[il].ssm_in,
+                    head_k_dim, num_k_heads, head_v_dim, num_v_heads, c, il, cb, gf);
+            auto [b, g] = build_beta_gate(lctx, ctx0, model.layers[il].ssm_beta_alpha, model.layers[il].ssm_beta, model.layers[il].ssm_alpha,
+                    model.layers[il].ssm_dt, model.layers[il].ssm_a, num_k_heads, num_v_heads, n_seqs, c, il, cb, gf);
+            q_h[h] = q; z_h[h] = z; b_h[h] = b; g_h[h] = g;
+            ggml_build_forward_expand(gf, q);
+            ggml_build_forward_expand(gf, z);
+            ggml_build_forward_expand(gf, b);
+            ggml_build_forward_expand(gf, g);
+        }
+        for (int h = 0; h < 2; ++h) {
+            auto out = build_qkv(ctx0, kv_self.s_l[il], model.layers[il].ssm_conv1d,
+                    q_h[h], ggml_view_2d(ctx0, inp_s_seq_qnext, inp_s_seq_qnext->ne[0], nh[h], inp_s_seq_qnext->nb[1],
+                            (size_t) (h ? nA : 0) * inp_s_seq_qnext->nb[1]), b_h[h], g_h[h],
+                    head_k_dim, num_k_heads, head_v_dim, num_v_heads, hparams.ssm_d_conv,
+                    state_seq_id_local, qnext_state_slots, h == 0 ? reset_state_local : false, hparams.f_norm_rms_eps,
+                    model.layers[il].ssm_beta_alpha ? 0 : 1, il, cb, gf, nullptr, nullptr);
+            o_h[h] = build_gated_output(lctx, ctx0, model.layers[il].ssm_norm, model.layers[il].ssm_out, out, z_h[h], head_v_dim, num_v_heads, nh[h], il, cb, gate_op);
+            ggml_build_forward_expand(gf, o_h[h]);
+        }
+        ggml_tensor * gated_split = ggml_concat(ctx0, o_h[0], o_h[1], 1);
+        if (inp_out_ids) {
+            gated_split = ggml_get_rows(ctx0, gated_split, inp_out_ids);
+            input       = ggml_get_rows(ctx0, input, inp_out_ids);
+        }
+        ggml_tensor * res = external_residual ? gated_split : ggml_add(ctx0, gated_split, input);
+        cb(res, "ssm_output", il);
+        return res;
+    }
+
     auto [qkv_mixed, z] = build_qkvz(lctx, ctx0, model.layers[il].wqkv, model.layers[il].wqkv_gate, model.layers[il].ssm_in,
             head_k_dim, num_k_heads, head_v_dim, num_v_heads, cur, il, cb, gf);
 
