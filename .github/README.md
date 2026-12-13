@@ -1,25 +1,70 @@
-# QwenSnap4
+# Qwen4Snap35B
 
-A fork of [ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp) that serves Qwen4-35B-A3B on a 32 GB Snapdragon X
-mini PC, with an NPU coprocessor for prompt processing.
+**A 35-billion-parameter model on a €400 mini PC.** This fork of [ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp)
+serves Qwen4-35B-A3B on a Snapdragon X mini PC, a complete computer bought on Amazon. It processes prompts at about 275 tok/s,
+generates at about 43 tok/s and holds a 307,200-token context. The whole box draws 58 W at the wall while it generates
+and 15 W while it waits.
 
-One Lenovo "Purwa" mini PC (Snapdragon X X1-26-100, 8 Oryon cores, Hexagon v73 NPU, 32 GB, Ubuntu 26.04 aarch64)
-serves the 35B-A3B hybrid model with a 307,200-token context at 8-bit K/V, multi-token-prediction drafts and
-NPU-assisted prefill. Paused conversations and context checkpoints are kept on the NVMe and loaded back from it.
+The box is a Lenovo "Purwa" mini PC: Snapdragon X X1-26-100 (8 Oryon cores, Hexagon v73 NPU), 32 GB LPDDR5X, 512 GB
+NVMe, Ubuntu 26.04 aarch64. The fork puts the whole chip to work. The CPU cores generate, with the model's own
+multi-token-prediction head drafting ahead. The NPU computes the heavy products of each prompt block while the cores
+run the rest. A kernel with Qualcomm's memory-latency governor (not in mainline Linux) drives the memory and cache
+clocks, which adds 6 to 12 % to generation. Before this work the same box ran the same model at 18 to 19 tok/s.
 
-| Measure (one request at a time) | Value |
+## Cost, power and speed
+
+Measured on 13 December 2026, one request at a time: the same 13K-token real text for prompt processing and a code
+prompt (greedy, thinking off) for generation. Power is the whole computer at the wall, power supply included, read
+with a smart plug (median of the readings over four minutes of each load).
+
+| Measure | Value |
 | --- | ---: |
-| Prefill, 13K-token real text, warm process | 269 to 278 tok/s |
+| Price | €400 on Amazon, complete computer |
+| Generation | 43.1 tok/s at 58.4 W |
+| Prompt processing | 275 tok/s at 55.7 W |
+| Idle, model loaded and ready | 15.4 W |
+| Context | 307,200 tokens in 32 GB |
+| Energy per million generated tokens | 0.38 kWh (€0.13 at 35.68c/kWh, the Irish average in December 2026) |
+| Energy per million prompt tokens | 0.06 kWh (€0.02) |
+| Idle for a year | 135 kWh (about €48) |
+
+Three boxes behind a gateway with session affinity serve three conversations at once, each with its own 300K context
+and NVMe cache, for €1,200 of hardware and about 175 W while all three generate.
+
+Every power reading is in [RESULTS.md](../qwensnap4/docs/RESULTS.md#power-at-the-wall).
+
+## Same box, before and after this work
+
+| Measure (one request at a time) | Stock: ik_llama.cpp on the CPU, stock kernel | This fork | Gain |
+| --- | ---: | ---: | ---: |
+| Prompt processing, 13K-token real text | about 108 tok/s | 269 to 278 tok/s | 2.5x |
+| Generation, greedy | 18 to 19 tok/s | 45.4 tok/s (six-prompt panel median) | 2.4x |
+| Context | 32,768 | 307,200 | 9.4x |
+
+| Measure | Value |
+| --- | ---: |
 | Prefill, 31K-token text | 243 tok/s |
-| Decode, greedy (code / JSON / prose) | 42.4 / 54.1 / 32.7 tok/s; six-prompt panel median 45.4 to 45.5 |
+| Decode, greedy (code / JSON / prose) | 42.4 / 54.1 / 32.7 tok/s |
 | Decode, thinking at temperature 1.0 | about 38 tok/s |
 | Context | 307,200 tokens, q8_0 K/V; needles found exactly at 100K, 200K and 300K |
 | Decode at depth (greedy prose) | 17.6 / 14.4 / 13.0 tok/s at 100K / 200K / 300K |
 | Paused 300K conversation back from the NVMe | 4.3 GB state in 1.5 s, then only the new tokens are prefilled |
-| Memory available while serving | 4.1 to 6.1 GB of 32; lowest 3.7 GB at 300K depth |
+| Memory available while serving | 4.1 to 6.1 GB of 32; lowest 3.6 GiB at 300K depth |
 
-The CPU-only start point on the same box (ik_llama.cpp, no NPU, stock kernel) was about 108 tok/s prefill and 18 to 19
-tok/s decode. [qwensnap4/docs/RESULTS.md](../qwensnap4/docs/RESULTS.md) has every step, what it gave and what did not work.
+[qwensnap4/docs/RESULTS.md](../qwensnap4/docs/RESULTS.md) has every step, what it gave and what did not work.
+
+## What makes it fast
+
+- **NPU prompt processing.** Two coprocessor processes (`npud`) run the dense products of each 2,048-token prompt
+  block and the 1,695 most used routed experts on the Hexagon NPU (fp16 HMX, IQ experts in their own format). The block
+  runs as two halves in flight: the NPU computes one half's products while the cores run the other half.
+- **Drafted generation.** The model's multi-token-prediction head drafts up to 6 tokens a step, with a draft controller,
+  sampled drafts and a cut output table that makes each draft cheap. The main model verifies every draft, so the output
+  distribution does not change.
+- **ARM kernels** for the delta-net recurrence, the SSM convolution and sparse attention (rows read in place).
+- **Memory clocks.** The memory-latency governor adds 6 to 12 % to generation (built from the kernel procedure in
+  `qwensnap4/kernel/`).
+- **Long context on 32 GB.** 8-bit K/V, context checkpoints and paused conversations on the NVMe.
 
 ## What is in this fork
 

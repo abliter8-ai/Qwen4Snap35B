@@ -81,3 +81,17 @@ Model: ISTA-DASLab Qwen4-35B-A3B GSQ-RCO IQ3_XXS (15.5 GB) + BF16 n-gram table. 
   chi-square by position, pooled and by adjacent pair: p 0.19 / 0.80 / 0.998 against the served build).
 - Each roll-out passed a qualification: a needle in the 13K text, prefix reuse and decode at depth, a marker at 31K
   tokens, tiny-prompt replies, decode panels, and a restart soak with a DSP mapping check.
+
+## Power at the wall
+
+13 December 2026, one box, the served lane (307,200 context, two NPU processes, draft controller on), one request at a
+time. Smart plug on the box's own outlet (whole computer and its power supply); the plug's sensor updates about every
+30 s and lags about 30 s, so each phase counts only readings from 45 s after its start. Four minutes per phase.
+
+| Phase | Readings (W) | Median | Speed |
+| --- | --- | ---: | --- |
+| Idle, model loaded | 15.0, 16.3, 19.3, 15.4, 15.4, 15.1, 15.4 | 15.4 W | - |
+| Prompt processing: the 13K-token real text 5 times, no prompt cache | 55.2, 54.2, 56.8, 56.3, 54.0, 58.1 | 55.7 W | 273.1 to 277.3 tok/s, median 275.1 |
+| Generation: an interval-tree module with tests, greedy, thinking off, 3,000 tokens 3 times | 57.8, 55.2, 59.1, 60.4, 59.1, 54.5 | 58.4 W | 43.0, 43.0, 43.3 tok/s |
+
+Derived: 0.377 kWh per million generated tokens and 0.056 kWh per million prompt tokens.
