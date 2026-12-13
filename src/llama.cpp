@@ -5846,11 +5846,22 @@ static bool llm_load_tensors(
             for (auto & it : model.tensors_by_name) by_name[it.first] = it.second;
             // IP-549 "auto": the upload type of a stack by the type of its weights, and megabytes of one expert of a layer
             const bool hot_auto = hot_type == "auto";
+            // IP-549 step 22: IQ2 and IQ3_XXS experts in their own type (native NPU kernels), counted at their NPU size
+            static const int hot_native = getenv("IP549_HOT_NATIVE") ? atoi(getenv("IP549_HOT_NATIVE")) : 0;
+            auto hot_is_native = [](int t) {
+                return hot_native > 0 && (t == (int) GGML_TYPE_IQ2_XXS || t == (int) GGML_TYPE_IQ2_XS || t == (int) GGML_TYPE_IQ2_S ||
+                                      t == (int) GGML_TYPE_IQ3_XXS);
+            };
             auto hot_want_of = [&](const ggml_tensor * t) {
                 if (!hot_auto) return hot_want;
+                if (hot_is_native((int) t->type)) return (int) t->type;
                 return t->type == GGML_TYPE_IQ3_S || t->type == GGML_TYPE_Q4_K ? (int) GGML_TYPE_Q4_K : (int) GGML_TYPE_Q8_0;
             };
-            auto hot_bytes = [](int want) { return want == (int) GGML_TYPE_Q4_K ? 0.625 : want == (int) GGML_TYPE_Q4_0 ? 0.5625 : 1.0625; };
+            auto hot_bytes = [&](int want) {
+                if (hot_native == 1) return (double) ggml_type_size((ggml_type) want) / (double) ggml_blck_size((ggml_type) want);
+                if (hot_is_native(want)) return want == (int) GGML_TYPE_IQ3_XXS ? 1.0 : 0.625;
+                return want == (int) GGML_TYPE_Q4_K ? 0.625 : want == (int) GGML_TYPE_Q4_0 ? 0.5625 : 1.0625;
+            };
             auto hot_expert_mb = [&](const std::string & down_name) {
                 auto d = by_name.find(down_name);
                 const std::string base = down_name.substr(0, down_name.find("ffn_down_exps"));
@@ -5910,7 +5921,8 @@ static bool llm_load_tensors(
                     n_hot += (int) it.second.size();
                 }
             }
-            LLAMA_LOG_INFO("%s: IP-540 hot experts: %d experts in %d layers sent (%.0f MB as %s) from %s\n", __func__, n_hot, n_layers, used, hot_type.c_str(), hot_file);
+            LLAMA_LOG_INFO("%s: IP-540 hot experts: %d experts in %d layers sent (%.0f MB as %s%s) from %s\n", __func__, n_hot, n_layers, used, hot_type.c_str(),
+                           hot_native == 1 ? ", IQ types native, own size" : hot_native > 0 ? ", IQ types native" : "", hot_file);
         }
         const int n_npu = ggml_ip540_commit();
         LLAMA_LOG_INFO("%s: IP-540 NPU coprocessor: %d weights sent, %d on the NPU\n", __func__, n_sent, n_npu);
