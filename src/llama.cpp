@@ -5828,7 +5828,9 @@ static bool llm_load_tensors(
         if (const char * hot_file = getenv("IP540_HOT_FILE")) {
             const double hot_mb = getenv("IP540_HOT_MB") ? atof(getenv("IP540_HOT_MB")) : 1000.0;
             const int hot_max_k = getenv("IP540_HOT_MAX_K") ? atoi(getenv("IP540_HOT_MAX_K")) : 64;
-            const bool q4 = getenv("IP540_HOT_TYPE") && std::string(getenv("IP540_HOT_TYPE")) == "q4_0";
+            const std::string hot_type = getenv("IP540_HOT_TYPE") ? getenv("IP540_HOT_TYPE") : "q8_0";
+            const bool q4 = hot_type == "q4_0" || hot_type == "q4_k";   // q4_k (IP-549): IQ3_S experts go up without loss
+            const int hot_want = hot_type == "q4_k" ? (int) GGML_TYPE_Q4_K : q4 ? (int) GGML_TYPE_Q4_0 : (int) GGML_TYPE_Q8_0;
             struct hot_row { std::string name; int expert; unsigned long long n; };
             std::vector<hot_row> rows;
             if (FILE * f = fopen(hot_file, "r")) {
@@ -5836,21 +5838,61 @@ static bool llm_load_tensors(
                 while (fscanf(f, "%255s %d %llu", name, &e, &n) == 3) rows.push_back({name, e, n});
                 fclose(f);
             }
-            std::stable_sort(rows.begin(), rows.end(), [](const hot_row & x, const hot_row & y) { return x.n > y.n; });
             std::map<std::string, ggml_tensor *> by_name;
             for (auto & it : model.tensors_by_name) by_name[it.first] = it.second;
+            // IP-549 "auto": the upload type of a stack by the type of its weights, and megabytes of one expert of a layer
+            const bool hot_auto = hot_type == "auto";
+            auto hot_want_of = [&](const ggml_tensor * t) {
+                if (!hot_auto) return hot_want;
+                return t->type == GGML_TYPE_IQ3_S || t->type == GGML_TYPE_Q4_K ? (int) GGML_TYPE_Q4_K : (int) GGML_TYPE_Q8_0;
+            };
+            auto hot_bytes = [](int want) { return want == (int) GGML_TYPE_Q4_K ? 0.625 : want == (int) GGML_TYPE_Q4_0 ? 0.5625 : 1.0625; };
+            auto hot_expert_mb = [&](const std::string & down_name) {
+                auto d = by_name.find(down_name);
+                const std::string base = down_name.substr(0, down_name.find("ffn_down_exps"));
+                auto u = by_name.find(base + "ffn_up_exps.weight");
+                if (d == by_name.end() || u == by_name.end()) return 0.0;
+                return (double) d->second->ne[0] * d->second->ne[1] * (2.0 * hot_bytes(hot_want_of(u->second)) + hot_bytes(hot_want_of(d->second))) / 1048576.0;
+            };
+            if (hot_auto) {
+                std::map<std::string, double> mb_of;
+                for (auto & r : rows) if (!mb_of.count(r.name)) mb_of[r.name] = hot_expert_mb(r.name);
+                std::stable_sort(rows.begin(), rows.end(), [&mb_of](const hot_row & x, const hot_row & y) {
+                    const double mx = mb_of[x.name], my = mb_of[y.name];
+                    return (mx > 0 ? x.n / mx : 0.0) > (my > 0 ? y.n / my : 0.0);
+                });
+            } else {
+                std::stable_sort(rows.begin(), rows.end(), [](const hot_row & x, const hot_row & y) { return x.n > y.n; });
+            }
             std::map<std::string, std::vector<int>> pick;
             double used = 0;
+            // IP-549: the coprocessor keeps a layer in one NPU session (IP549_LAYER_SPLIT); each session has its own budget
+            std::vector<int> hot_split;
+            if (const char * e = getenv("IP549_LAYER_SPLIT")) {
+                for (const char * q = e; *q; ) { hot_split.push_back(atoi(q)); q = strchr(q, ','); if (!q) break; q++; }
+            }
+            auto hot_sess = [&hot_split](const std::string & name) {
+                const size_t b = name.find("blk.");
+                const int l = b == std::string::npos ? 0 : atoi(name.c_str() + b + 4);
+                int s = 0;
+                while (s < (int) hot_split.size() && l >= hot_split[s]) s++;
+                return s;
+            };
+            std::vector<double> used_s(hot_split.size() + 1, 0.0);
+            const double hot_mb_s = hot_mb / (double) (hot_split.size() + 1);
             for (auto & r : rows) {
                 if (r.n == 0) break;
                 auto d = by_name.find(r.name);
                 if (d == by_name.end() || !d->second->data || !ggml_backend_buffer_is_host(d->second->buffer)) continue;
-                const double mb = 3.0 * d->second->ne[0] * d->second->ne[1] * (q4 ? 0.5625 : 1.0625) / 1048576.0;
+                const double mb = hot_auto ? hot_expert_mb(r.name) : 3.0 * d->second->ne[0] * d->second->ne[1] * (q4 ? 0.5625 : 1.0625) / 1048576.0;
+                if (mb <= 0) continue;
                 auto & v = pick[r.name];
                 if ((int) v.size() >= hot_max_k) continue;
-                if (used + mb > hot_mb) break;
+                const int hs = hot_sess(r.name);
+                if (used_s[hs] + mb > hot_mb_s) continue;
                 v.push_back(r.expert);
                 used += mb;
+                used_s[hs] += mb;
             }
             int n_layers = 0, n_hot = 0;
             for (auto & it : pick) {
@@ -5859,12 +5901,12 @@ static bool llm_load_tensors(
                 if (up == by_name.end() || gate == by_name.end()) continue;
                 std::sort(it.second.begin(), it.second.end());
                 if (ggml_ip540_hot_add(up->second, gate->second, by_name[it.first], it.second.data(), (int) it.second.size(),
-                                       q4 ? (int) GGML_TYPE_Q4_0 : (int) GGML_TYPE_Q8_0)) {
+                                       hot_auto ? (hot_want_of(up->second) | (hot_want_of(by_name[it.first]) << 16)) : hot_want)) {
                     n_layers++;
                     n_hot += (int) it.second.size();
                 }
             }
-            LLAMA_LOG_INFO("%s: IP-540 hot experts: %d experts in %d layers sent (%.0f MB as %s) from %s\n", __func__, n_hot, n_layers, used, q4 ? "q4_0" : "q8_0", hot_file);
+            LLAMA_LOG_INFO("%s: IP-540 hot experts: %d experts in %d layers sent (%.0f MB as %s) from %s\n", __func__, n_hot, n_layers, used, hot_type.c_str(), hot_file);
         }
         const int n_npu = ggml_ip540_commit();
         LLAMA_LOG_INFO("%s: IP-540 NPU coprocessor: %d weights sent, %d on the NPU\n", __func__, n_sent, n_npu);

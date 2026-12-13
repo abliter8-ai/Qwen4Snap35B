@@ -19549,6 +19549,7 @@ struct ip540_hot_args {
 static void ip540_hot_begin(const struct ip540_hot_args * a, struct ggml_compute_state_shared * shared);
 static void ip540_hot_send(void);
 static void ip540_hot_finish(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+static void ip549_hot_finish_mt(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 
 static void ggml_compute_forward_mul_mat_id(
         const struct ggml_compute_params * params,
@@ -28956,12 +28957,12 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
         case GGML_OP_MUL_MAT_ID:
             {
                 ggml_compute_forward_mul_mat_id(params, tensor);
-                if (params->ith == 0) ip540_hot_finish(params, tensor);
+                ip549_hot_finish_mt(params, tensor);
             } break;
         case GGML_OP_MOE_FUSED_UP_GATE:
             {
                 ggml_compute_forward_mul_mat_id_up_gate(params, tensor);
-                if (params->ith == 0) ip540_hot_finish(params, tensor);
+                ip549_hot_finish_mt(params, tensor);
             } break;
         case GGML_OP_FUSED_UP_GATE:
             {
@@ -31615,6 +31616,9 @@ struct ip540_group {
     const struct ggml_tensor * x;
     int n_tokens, cols;
     int done;
+    int sess;                           // IP-549: the NPU session of the group's weights and its data buffer
+    uint8_t * base;
+    size_t base_size;
 };
 
 struct ip540_plan {
@@ -31627,7 +31631,7 @@ struct ip540_plan {
 
 #ifdef IP540_CLIENT
 #define IP540_HASH 8192
-static struct { const struct ggml_tensor * t; int id; int rows; int cols; int ok; } g_npu_w[IP540_HASH];
+static struct { const struct ggml_tensor * t; int id; int rows; int cols; int ok; int sess; } g_npu_w[IP540_HASH];
 static int      g_npu_state = 0;  // 0 not tried, 1 connected, -1 off
 static int      g_npu_ready = 0;  // weights committed
 static int      g_npu_fd = -1;
@@ -31635,6 +31639,9 @@ static uint8_t * g_npu_shm = NULL;
 static size_t   g_npu_shm_size = 0;
 static uint8_t * g_npu_io = NULL;      // data buffer on the NPU, mapped here too (NULL: data goes through the shm region)
 static size_t   g_npu_io_size = 0;
+#define IP549_MAX_SESS 4
+static uint8_t * g_npu_io_s[IP549_MAX_SESS];      // IP-549: data buffers of the extra NPU sessions (stacks of routed experts)
+static size_t   g_npu_io_s_size[IP549_MAX_SESS];
 #define IP540_DATA      (g_npu_io ? g_npu_io : g_npu_shm)
 #define IP540_DATA_SIZE (g_npu_io ? g_npu_io_size : g_npu_shm_size)
 static int      g_npu_min_n = 32;
@@ -31671,7 +31678,7 @@ static int ip540_rpc(struct ip540_msg * m) {
 static void ip540_hot_commit(const int32_t * ok);
 
 // Asks the coprocessor for a data buffer on the NPU and maps it. Without it the shm region carries the data.
-static void ip540_io_setup(void) {
+static void ip540_io_setup_sess(int sess) {
     const char * e = getenv("IP540_NPU_IO_MB");
     const long mb = e ? atol(e) : 240;
     if (mb <= 0) return;
@@ -31679,6 +31686,7 @@ static void ip540_io_setup(void) {
     memset(&m, 0, sizeof(m));
     m.op = IP540_IOBUF;
     m.a = (uint32_t) mb;
+    m.b = (uint32_t) sess;
     ssize_t r;
     do { r = send(g_npu_fd, &m, sizeof(m), MSG_NOSIGNAL); } while (r < 0 && errno == EINTR);
     if (r != (ssize_t) sizeof(m)) return;
@@ -31697,9 +31705,17 @@ static void ip540_io_setup(void) {
     void * io = mmap(NULL, (size_t) m.u, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
     if (io == MAP_FAILED) { fprintf(stderr, "ip540: cannot map the NPU data buffer (%s)\n", strerror(errno)); return; }
-    g_npu_io = (uint8_t *) io;
-    g_npu_io_size = (size_t) m.u;
-    fprintf(stderr, "ip540: data buffer on the NPU mapped, %.0f MB\n", (double) g_npu_io_size / 1048576.0);
+    if (sess == 0) { g_npu_io = (uint8_t *) io; g_npu_io_size = (size_t) m.u; }
+    else { g_npu_io_s[sess] = (uint8_t *) io; g_npu_io_s_size[sess] = (size_t) m.u; }
+    fprintf(stderr, "ip540: data buffer on the NPU mapped, %.0f MB (session %d)\n", (double) m.u / 1048576.0, sess);
+}
+static void ip540_io_setup(void) { ip540_io_setup_sess(0); }
+// Maps the data buffer of an extra session once. Returns 1 when it is there.
+static int ip549_sess_io(int s) {
+    static int tried[IP549_MAX_SESS];
+    if (s <= 0 || s >= IP549_MAX_SESS) return 0;
+    if (!tried[s]) { tried[s] = 1; ip540_io_setup_sess(s); }
+    return g_npu_io_s[s] != NULL;
 }
 
 static void ip540_off(const char * why) {
@@ -31835,11 +31851,20 @@ int ggml_ip540_commit(void) {
         const int32_t * ok = (const int32_t *) g_npu_shm;
         for (int k = 0; k < IP540_HASH; k++) {
             if (g_npu_w[k].t) {
-                g_npu_w[k].ok = ok[g_npu_w[k].id] != 0;
-                n += g_npu_w[k].ok;
+                const int o = ok[g_npu_w[k].id];
+                g_npu_w[k].ok = o > 0 && o <= IP549_MAX_SESS;
+                g_npu_w[k].sess = g_npu_w[k].ok ? o - 1 : 0;
             }
         }
         ip540_hot_commit(ok);
+        // IP-549: a weight in an extra session needs the data buffer of that session (ok[] is in the shm region; the
+        // IOBUF exchange does not write there)
+        for (int k = 0; k < IP540_HASH; k++) {
+            if (g_npu_w[k].t && g_npu_w[k].ok) {
+                if (g_npu_w[k].sess > 0 && !ip549_sess_io(g_npu_w[k].sess)) g_npu_w[k].ok = 0;
+                n += g_npu_w[k].ok;
+            }
+        }
         g_npu_ready = 1;
         fprintf(stderr, "ip540: %d of %d weights on the NPU, %.0f MB\n", n, g_npu_sent, (double) m.u / 1048576.0);
     } else {
@@ -31893,8 +31918,11 @@ static struct ip540_plan * ip540_make_plan(const struct ggml_cgraph * cgraph) {
             plan->groups = calloc((size_t) cgraph->n_nodes, sizeof(struct ip540_group)); // an upper bound
         }
         struct ip540_group * g = cur >= 0 ? &plan->groups[cur] : NULL;
-        if (!g || g->x != x || g->n >= IP540_MAX_GROUP || g->off[1 + g->n] + yb > IP540_DATA_SIZE) {
-            if (xb + yb > IP540_DATA_SIZE) continue;
+        const int ws = g_npu_w[k].sess;
+        uint8_t * const wbase = ws > 0 ? g_npu_io_s[ws] : IP540_DATA;
+        const size_t wsize = ws > 0 ? g_npu_io_s_size[ws] : IP540_DATA_SIZE;
+        if (!g || g->x != x || g->sess != ws || g->n >= IP540_MAX_GROUP || g->off[1 + g->n] + yb > wsize) {
+            if (!wbase || xb + yb > wsize) continue;
             cur = plan->n_groups++;
             g = &plan->groups[cur];
             g->x = x;
@@ -31902,6 +31930,7 @@ static struct ip540_plan * ip540_make_plan(const struct ggml_cgraph * cgraph) {
             g->cols = (int) x->ne[0];
             g->off[0] = 0;
             g->off[1] = xb; // the first output starts after the input
+            g->sess = ws; g->base = wbase; g->base_size = wsize;
         }
         // off[1 + n] is where this product's output starts; off[2 + n] where the next one would
         g->wid[g->n] = g_npu_w[k].id;
@@ -31929,11 +31958,11 @@ static int ip540_exec(struct ip540_plan * plan, const struct ggml_cgraph * cgrap
         pthread_mutex_lock(&g_npu_mutex);
         if (g_npu_state > 0) {
             const int64_t t0 = ggml_time_us();
-            memcpy(IP540_DATA + g->off[0], node->src[1]->data, (size_t) g->cols * g->n_tokens * sizeof(float));
+            memcpy(g->base + g->off[0], node->src[1]->data, (size_t) g->cols * g->n_tokens * sizeof(float));
             struct ip540_msg m;
             memset(&m, 0, sizeof(m));
             m.op = IP540_RUN;
-            m.d = g_npu_io ? 1 : 0;
+            m.d = g->sess > 0 || g_npu_io ? 1 : 0;
             m.a = (uint32_t) g->n_tokens;
             m.b = (uint32_t) g->cols;
             m.c = (uint32_t) g->n;
@@ -31952,7 +31981,7 @@ static int ip540_exec(struct ip540_plan * plan, const struct ggml_cgraph * cgrap
         pthread_mutex_unlock(&g_npu_mutex);
     }
     if (!g->done) return 0;
-    memcpy(node->data, IP540_DATA + g->off[1 + slot], (size_t) node->ne[0] * node->ne[1] * sizeof(float));
+    memcpy(node->data, g->base + g->off[1 + slot], (size_t) node->ne[0] * node->ne[1] * sizeof(float));
     return 1;
 }
 
@@ -31964,6 +31993,7 @@ struct ip540_hot_layer {
     const struct ggml_tensor * up, * down;
     int n_hot;
     int wid[2];                        // stacks: [up; gate], down
+    int sess[2];                       // IP-549: the NPU session of each stack
     int ok;
     int16_t map[IP540_HOT_EXPERTS];    // expert -> place in the stacks, or -1
 };
@@ -31976,6 +32006,10 @@ static struct {
     int P, cols, rows;
     size_t off_ix, off_x, off_y;
     int64_t t0;
+    uint8_t * base;                    // IP-549: the data buffer of the stack's session
+    int io;
+    int ok;                            // IP-549: the reply was read and is good
+    double dsp_ms;
 } g_hot_job;
 static int64_t g_hot_saved[IP540_HOT_EXPERTS];
 static struct ip540_rowmap * g_hot_pairs = NULL;
@@ -32027,7 +32061,7 @@ int ggml_ip540_hot_add(const struct ggml_tensor * up, const struct ggml_tensor *
             if (!bad) {
                 memset(&m, 0, sizeof(m));
                 m.op = IP540_WEIGHT; m.a = (uint32_t) up->type; m.b = (uint32_t) (2 * up->ne[1]); m.c = (uint32_t) up->ne[0]; m.d = (uint32_t) n;
-                m.u = (uint64_t) n * 2 * ub; m.v = (uint64_t) want_type;
+                m.u = (uint64_t) n * 2 * ub; m.v = (uint64_t) (want_type & 0xffff);
                 snprintf(m.name, sizeof(m.name), "%.100s#upgate", up->name);
                 if (ip540_rpc(&m) == 0) L->wid[0] = m.status; else bad = 1;
             }
@@ -32035,7 +32069,7 @@ int ggml_ip540_hot_add(const struct ggml_tensor * up, const struct ggml_tensor *
                 for (int i = 0; i < n; i++) memcpy(g_npu_shm + (size_t) i * db, (const char *) down->data + (size_t) experts[i] * db, db);
                 memset(&m, 0, sizeof(m));
                 m.op = IP540_WEIGHT; m.a = (uint32_t) down->type; m.b = (uint32_t) down->ne[1]; m.c = (uint32_t) down->ne[0]; m.d = (uint32_t) n;
-                m.u = (uint64_t) n * db; m.v = (uint64_t) want_type;
+                m.u = (uint64_t) n * db; m.v = (uint64_t) ((want_type >> 16) ? (want_type >> 16) : (want_type & 0xffff));
                 snprintf(m.name, sizeof(m.name), "%.100s#hot", down->name);
                 if (ip540_rpc(&m) == 0) L->wid[1] = m.status; else bad = 1;
             }
@@ -32053,12 +32087,20 @@ int ggml_ip540_hot_add(const struct ggml_tensor * up, const struct ggml_tensor *
 
 // After a commit: which stacks are on the NPU.
 static void ip540_hot_commit(const int32_t * ok) {
-    int n = 0, e = 0;
+    int n = 0, e = 0, n_ext = 0;
     for (int l = 0; l < g_hot_n; l++) {
-        g_hot[l].ok = ok[g_hot[l].wid[0]] != 0 && ok[g_hot[l].wid[1]] != 0;
-        if (g_hot[l].ok) { n++; e += g_hot[l].n_hot; }
+        const int o0 = ok[g_hot[l].wid[0]], o1 = ok[g_hot[l].wid[1]];
+        g_hot[l].ok = o0 > 0 && o1 > 0 && o0 <= IP549_MAX_SESS && o1 <= IP549_MAX_SESS;
+        g_hot[l].sess[0] = g_hot[l].ok ? o0 - 1 : 0;
+        g_hot[l].sess[1] = g_hot[l].ok ? o1 - 1 : 0;
     }
-    if (g_hot_n) fprintf(stderr, "ip540: hot experts on the NPU: %d in %d layers (%d layers sent)\n", e, n, g_hot_n);
+    for (int l = 0; l < g_hot_n; l++) {
+        for (int k = 0; k < 2 && g_hot[l].ok; k++) {
+            if (g_hot[l].sess[k] > 0 && !ip549_sess_io(g_hot[l].sess[k])) g_hot[l].ok = 0;
+        }
+        if (g_hot[l].ok) { n++; e += g_hot[l].n_hot; n_ext += g_hot[l].sess[0] > 0; }
+    }
+    if (g_hot_n) fprintf(stderr, "ip540: hot experts on the NPU: %d in %d layers (%d layers sent, %d in extra sessions)\n", e, n, g_hot_n, n_ext);
 }
 
 // Thread 0, when the rows of a block are grouped by expert and before the threads start on them: takes the pairs of
@@ -32079,7 +32121,12 @@ static void ip540_hot_begin(const struct ip540_hot_args * a, struct ggml_compute
     const int rows = a->kind == 0 ? 2 * (int) a->w->ne[1] : (int) a->w->ne[1];
     const size_t off_x = ((size_t) P * 4 + 4095) & ~(size_t) 4095;
     const size_t off_y = off_x + (((size_t) P * cols * 4 + 4095) & ~(size_t) 4095);
-    if (off_y + (size_t) P * rows * 4 > IP540_DATA_SIZE) return;
+    const int sess = L->sess[a->kind];
+    uint8_t * const base = sess > 0 ? g_npu_io_s[sess] : IP540_DATA;
+    const size_t base_size = sess > 0 ? g_npu_io_s_size[sess] : IP540_DATA_SIZE;
+    if (!base || off_y + (size_t) P * rows * 4 > base_size) return;
+    g_hot_job.base = base;
+    g_hot_job.io = sess > 0 || g_npu_io ? 1 : 0;
     if (P > g_hot_pairs_cap) {
         free(g_hot_pairs);
         g_hot_pairs_cap = P + 1024;
@@ -32102,8 +32149,8 @@ static void ip540_hot_send(void) {
     const struct ip540_hot_layer * L = g_hot_job.L;
     const struct ip540_rowmap * map = (const struct ip540_rowmap *) a->rows;
     const int64_t t0 = ggml_time_us();
-    int32_t * ix = (int32_t *) (IP540_DATA + g_hot_job.off_ix);
-    float * x = (float *) (IP540_DATA + g_hot_job.off_x);
+    int32_t * ix = (int32_t *) (g_hot_job.base + g_hot_job.off_ix);
+    float * x = (float *) (g_hot_job.base + g_hot_job.off_x);
     const size_t rb = (size_t) g_hot_job.cols * sizeof(float);
     const int64_t ne11 = a->src1->ne[1];
     int p = 0;
@@ -32119,7 +32166,7 @@ static void ip540_hot_send(void) {
     struct ip540_msg m;
     memset(&m, 0, sizeof(m));
     m.op = IP540_RUNID;
-    m.d = g_npu_io ? 1 : 0;
+    m.d = g_hot_job.io;
     m.a = (uint32_t) g_hot_job.P; m.b = (uint32_t) g_hot_job.cols; m.c = (uint32_t) (a->dst->ne[1] * a->dst->ne[2]);
     m.ids[0] = L->wid[a->kind];
     m.off[0] = g_hot_job.off_x; m.off[1] = g_hot_job.off_y; m.v = g_hot_job.off_ix;
@@ -32147,7 +32194,7 @@ static void ip540_hot_finish(const struct ggml_compute_params * params, struct g
     }
     const int64_t ts = ggml_time_us();
     if (ok) {
-        const float * y = (const float *) (IP540_DATA + g_hot_job.off_y);
+        const float * y = (const float *) (g_hot_job.base + g_hot_job.off_y);
         const int rows = g_hot_job.rows;
         if (a->kind == 1) {
             for (int p = 0; p < g_hot_job.P; p++) {
@@ -32193,7 +32240,70 @@ static void ip540_hot_finish(const struct ggml_compute_params * params, struct g
     g_hot_scatter_ms += (ggml_time_us() - ts) / 1e3;
     g_hot_job.state = 0;
 }
+// IP-549: the end of a hot job with all threads. Thread 0 reads the reply; then each thread writes its share of the
+// rows. Every thread of the node calls this after the node's own work. IP549_HOT_FINISH_1T=1 gives the old path.
+static void ip549_hot_finish_mt(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
+    if (g_hot_job.state == 0 || g_hot_job.a.dst != dst) return;
+    static int one_thread = -1;
+    if (one_thread < 0) { const char * e = getenv("IP549_HOT_FINISH_1T"); one_thread = e && e[0] == '1'; }
+    const struct ip540_hot_args * a = &g_hot_job.a;
+    const int rows = g_hot_job.rows, P = g_hot_job.P, n_ff = rows / 2;
+    if (one_thread || params->nth < 2 || (a->kind == 0 && n_ff > 1024)) {
+        if (params->ith == 0) ip540_hot_finish(params, dst);
+        return;
+    }
+    if (params->ith == 0) {
+        g_hot_job.ok = 0;
+        if (g_hot_job.state == 2) {
+            struct ip540_msg m;
+            const int64_t tw = ggml_time_us();
+            ssize_t r;
+            do { r = recv(g_npu_fd, &m, sizeof(m), 0); } while (r < 0 && errno == EINTR);
+            g_hot_wait_ms += (ggml_time_us() - tw) / 1e3;
+            g_hot_job.ok = r == (ssize_t) sizeof(m) && m.status >= 0;
+            if (g_hot_job.ok) g_hot_job.dsp_ms = m.t[3];
+            else ip540_off("hot expert dispatch failed");
+        }
+    }
+    ggml_barrier(params->shared);
+    const int64_t ts = ggml_time_us();
+    if (g_hot_job.ok) {
+        const float * y = (const float *) (g_hot_job.base + g_hot_job.off_y);
+        const int p0 = (int) ((int64_t) P * params->ith / params->nth), p1 = (int) ((int64_t) P * (params->ith + 1) / params->nth);
+        if (a->kind == 1) {
+            for (int p = p0; p < p1; p++) {
+                memcpy((char *) dst->data + g_hot_pairs[p].i1 * dst->nb[1] + (size_t) g_hot_pairs[p].i2 * dst->nb[2], y + (size_t) p * rows, (size_t) rows * sizeof(float));
+            }
+        } else {
+            float tmp[1024];
+            const float limit = *(const float *) (dst->op_params + 1);
+            for (int p = p0; p < p1; p++) {
+                const float * up = y + (size_t) p * rows;
+                float * out = (float *) ((char *) dst->data + g_hot_pairs[p].i1 * dst->nb[1] + (size_t) g_hot_pairs[p].i2 * dst->nb[2]);
+                ggml_vec_silu_f32(n_ff, tmp, up + n_ff);
+                if (limit > 1e-6f) {
+                    for (int j = 0; j < n_ff; j++) out[j] = MAX(-limit, MIN(limit, up[j])) * MIN(tmp[j], limit);
+                } else {
+                    for (int j = 0; j < n_ff; j++) out[j] = up[j] * tmp[j];
+                }
+            }
+        }
+    } else if (params->ith == 0) {
+        g_hot_job.state = 1;             // not sent, or the reply was bad: the CPU computes the pairs on this thread
+        ip540_hot_finish(params, dst);
+    }
+    ggml_barrier(params->shared);
+    if (params->ith == 0 && g_hot_job.ok) {
+        g_hot_runs++;
+        g_hot_pairs_n += (uint64_t) P;
+        g_hot_dsp_ms += g_hot_job.dsp_ms;
+        g_hot_ms += (ggml_time_us() - g_hot_job.t0) / 1e3;
+        g_hot_scatter_ms += (ggml_time_us() - ts) / 1e3;
+        g_hot_job.state = 0;
+    }
+}
 #else
+static void ip549_hot_finish_mt(const struct ggml_compute_params * params, struct ggml_tensor * dst) { (void) params; (void) dst; }
 int ggml_ip540_enabled(void) { return 0; }
 int ggml_ip540_hot_add(const struct ggml_tensor * up, const struct ggml_tensor * gate, const struct ggml_tensor * down, const int * experts, int n, int want_type) {
     (void) up; (void) gate; (void) down; (void) experts; (void) n; (void) want_type; return 0;
