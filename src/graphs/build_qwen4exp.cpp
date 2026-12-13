@@ -817,7 +817,8 @@ ggml_cgraph * llm_build_context::build_qwen4exp() {
                 nextn.hc_head_norm, nextn.hc_head_down, nextn.hc_head_up,
                 nullptr, nullptr, n_embd, -1, cb);
 
-        cur = llm_build_lora_mm(lctx, ctx0, model.output, cur);
+        // IP-549: the cut output table when the engine has one (IP549_DRAFT_VOCAB)
+        cur = llm_build_lora_mm(lctx, ctx0, model.ip549_draft_out ? model.ip549_draft_out : model.output, cur);
         cb(cur, "result_output", -1);
         ggml_build_forward_expand(gf, cur);
         return gf;

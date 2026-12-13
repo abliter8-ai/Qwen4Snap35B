@@ -614,6 +614,9 @@ struct llama_model {
     struct ggml_tensor * loop_kv_res_query = nullptr;
     struct ggml_tensor * output_norm_enc;
     struct ggml_tensor * output_mtp = nullptr;
+    // IP-549: the draft head's cut output table and the vocabulary id of each of its rows
+    struct ggml_tensor * ip549_draft_out = nullptr;
+    std::vector<int32_t> ip549_draft_ids;
     struct ggml_tensor * hc_head_base = nullptr;
     struct ggml_tensor * hc_head_fn = nullptr;
     struct ggml_tensor * hc_head_scale = nullptr;
