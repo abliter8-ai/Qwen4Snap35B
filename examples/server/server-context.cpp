@@ -641,6 +641,23 @@ void server_slot::reset() {
     task.reset();
 }
 
+// IP-549: true when the target graph emits the draft layer's hidden rows for every token of a batch, with or
+// without logits flags (build_qwen4exp.cpp: "result_mtp_embd" is taken before the output rows are selected).
+static bool ip549_hidden_rows_without_logits(const llama_model * model) {
+    static int cached = -1;
+    if (cached < 0) {
+        char arch[64] = {0};
+        const bool is_qwen4 = model != nullptr &&
+            llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch)) > 0 &&
+            strcmp(arch, "qwen4exp") == 0;
+        const char * old = getenv("IP549_PROMPT_HEAD");
+        cached = is_qwen4 && !(old != nullptr && old[0] == '1') ? 1 : 0;
+        LLAMA_LOG_INFO("%s: prompt tokens %s logits flags for the draft layer (arch %s)\n", __func__,
+                cached ? "get no" : "keep their", arch);
+    }
+    return cached == 1;
+}
+
 bool server_slot::need_embd() const {
     // stateless MTP assistants only need the last prompt hidden row
     return embedding || (uses_mtp() && common_speculative_needs_all_target_hidden(spec));
@@ -4577,7 +4594,12 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                     }
 
                     int p0 = system_tokens.size() + slot.cache_tokens.pos_next();
-                    common_batch_add(batch, cur_tok, p0, { slot.id }, slot.need_embd());
+                    // IP-549: with a logits flag on every prompt token the output head (n_vocab rows) runs for
+                    // each of them. The Qwen4 graph gives the draft layer the hidden rows of all tokens of a batch
+                    // by itself (the embedding output is sized by the batch, not by the flags), so the flag is
+                    // not necessary there. IP549_PROMPT_HEAD=1 gives the old behaviour.
+                    common_batch_add(batch, cur_tok, p0, { slot.id },
+                            slot.need_embd() && (slot.embedding || !ip549_hidden_rows_without_logits(model)));
 
                     slot.cache_tokens.push_back(cur_tok);
 
