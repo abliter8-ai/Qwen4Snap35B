@@ -1,4 +1,9 @@
 #include "server-task.h"
+#include <algorithm>
+#include <cstdio>
+#include <filesystem>
+#include <fcntl.h>
+#include <unistd.h>
 #include "server-chat.h"
 
 json result_timings::to_json() const {
@@ -1060,6 +1065,125 @@ size_t server_prompt::size() const {
     return res;
 }
 
+// IP-555: paused conversations on disk -----------------------------------------------------------------------------
+void server_prompt_cache::drop_pages(const std::string & path) {
+    const int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        return;
+    }
+    fdatasync(fd);
+    posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    close(fd);
+}
+
+// the format of a single-checkpoint spill file (server-context.cpp save_checkpoints_to_file)
+static bool ip555_write_ckpt(const std::string & path, const server_prompt_checkpoint & c) {
+    FILE * f = fopen(path.c_str(), "wb");
+    if (f == nullptr) {
+        return false;
+    }
+    const uint32_t magic = LLAMA_STATE_SEQ_MAGIC;
+    const uint32_t version = LLAMA_STATE_SEQ_VERSION;
+    const size_t count = 1;
+    const size_t len = c.data.size();
+    bool ok = fwrite(&magic, sizeof(magic), 1, f) == 1 && fwrite(&version, sizeof(version), 1, f) == 1 &&
+              fwrite(&count, sizeof(count), 1, f) == 1 && fwrite(&c.pos_min, sizeof(c.pos_min), 1, f) == 1 &&
+              fwrite(&c.pos_max, sizeof(c.pos_max), 1, f) == 1 && fwrite(&c.n_tokens, sizeof(c.n_tokens), 1, f) == 1 &&
+              fwrite(&len, sizeof(len), 1, f) == 1 && (len == 0 || fwrite(c.data.data(), 1, len, f) == len);
+    ok = fclose(f) == 0 && ok;
+    if (!ok) {
+        remove(path.c_str());
+        return false;
+    }
+    server_prompt_cache::drop_pages(path);
+    return true;
+}
+
+std::string server_prompt_cache::next_disk_path(const char * suffix) {
+    return disk_dir + "/prompt-" + std::to_string(++disk_seq) + suffix;
+}
+
+bool server_prompt_cache::to_disk(server_prompt & st) {
+    if (disk_dir.empty()) {
+        return false;
+    }
+    const std::string base = next_disk_path("");
+    if (!st.data.empty()) {
+        const std::string path = base + ".bin";
+        FILE * f = fopen(path.c_str(), "wb");
+        if (f == nullptr) {
+            return false;
+        }
+        // the header of llama_state_seq_save_file with no tokens (the cache keeps the tokens)
+        const uint32_t hdr[3] = { LLAMA_STATE_SEQ_MAGIC, LLAMA_STATE_SEQ_VERSION, 0 };
+        bool ok = fwrite(hdr, sizeof(hdr), 1, f) == 1 && fwrite(st.data.data(), 1, st.data.size(), f) == st.data.size();
+        ok = fclose(f) == 0 && ok;
+        if (!ok) {
+            LLAMA_LOG_INFO(" - writing a cached prompt to %s failed\n", path.c_str());
+            remove(path.c_str());
+            return false;
+        }
+        drop_pages(path);
+        st.disk_path = path;
+        st.disk_bytes = sizeof(hdr) + st.data.size();
+        st.data.clear();
+        st.data.shrink_to_fit();
+    }
+    int k = 0;
+    for (auto & c : st.checkpoints) {
+        if (c.data.empty()) {
+            continue;
+        }
+        if (!c.spill_path.empty()) { // reloaded from its spill file, which is still on disk
+            c.data.clear();
+            c.data.shrink_to_fit();
+            continue;
+        }
+        const std::string cp = base + "-ckpt-" + std::to_string(k++) + ".bin";
+        if (ip555_write_ckpt(cp, c)) {
+            c.spill_path = cp;
+            c.data.clear();
+            c.data.shrink_to_fit();
+        }
+    }
+    return true;
+}
+
+size_t server_prompt_cache::disk_size() const {
+    size_t res = 0;
+    std::error_code ec;
+    for (const auto & st : states) {
+        res += st.disk_bytes;
+        for (const auto & c : st.checkpoints) {
+            if (!c.spill_path.empty()) {
+                const auto n = std::filesystem::file_size(c.spill_path, ec);
+                if (!ec) {
+                    res += n;
+                }
+            }
+        }
+    }
+    return res;
+}
+
+std::list<server_prompt>::iterator server_prompt_cache::erase_state(std::list<server_prompt>::iterator it) {
+    if (!it->disk_path.empty()) {
+        remove(it->disk_path.c_str());
+    }
+    for (const auto & c : it->checkpoints) {
+        if (!c.spill_path.empty()) {
+            remove(c.spill_path.c_str());
+        }
+    }
+    return states.erase(it);
+}
+
+void server_prompt_cache::clear() {
+    while (!states.empty()) {
+        erase_state(states.begin());
+    }
+}
+
 size_t server_prompt_cache::size() const {
     size_t res = 0;
 
@@ -1127,11 +1251,39 @@ bool server_prompt_cache::load(server_prompt& prompt, const server_tokens& token
 
     if (it_best != states.end()) {
         LLAMA_LOG_INFO(" - found better prompt with f_keep = %.3f, sim = %.3f, n_keep = %d, n_discarded_prompt = %d\n", f_keep_best, sim_best, it_best->n_kept_prompt, it_best->n_discarded_prompt);
-        const size_t size = it_best->data.size();
-        const size_t n = llama_state_seq_set_data(ctx, it_best->data.data(), size, id_slot, 0);
-        if (n != size) {
-            LLAMA_LOG_INFO("failed to restore state with size %zu\n", size);
-            return false;
+        // IP-555: the checkpoints the slot holds belong to the prompt that is replaced; their spill files go with it
+        for (const auto & c : prompt.checkpoints) {
+            if (!c.spill_path.empty()) {
+                remove(c.spill_path.c_str());
+            }
+        }
+        if (!it_best->disk_path.empty()) {
+            const int64_t t_load = ggml_time_us();
+            llama_token no_tokens[1] = { 0 };
+            size_t n_tok = 0;
+            const size_t n = llama_state_seq_load_file(ctx, it_best->disk_path.c_str(), id_slot, no_tokens, 1, &n_tok);
+            remove(it_best->disk_path.c_str());
+            it_best->disk_path.clear();
+            if (n == 0) {
+                LLAMA_LOG_INFO("failed to restore a cached prompt from disk (%zu bytes)\n", it_best->disk_bytes);
+                llama_kv_cache_seq_rm(ctx, id_slot, -1, -1);
+                prompt.tokens.clear();
+                prompt.checkpoints.clear();
+                erase_state(it_best);
+                return false;
+            }
+            LLAMA_LOG_INFO(" - restored %.3f MiB from disk in %.2f ms\n", n / (1024.0 * 1024.0), (ggml_time_us() - t_load) / 1000.0);
+            it_best->disk_bytes = 0;
+        } else {
+            const size_t size = it_best->data.size();
+            const size_t n = llama_state_seq_set_data(ctx, it_best->data.data(), size, id_slot, 0);
+            if (n != size) {
+                LLAMA_LOG_INFO("failed to restore state with size %zu\n", size);
+                llama_kv_cache_seq_rm(ctx, id_slot, -1, -1);
+                prompt.tokens.clear();
+                prompt.checkpoints.clear();
+                return false;
+            }
         }
 
         it_best->data.clear();
@@ -1145,7 +1297,7 @@ bool server_prompt_cache::load(server_prompt& prompt, const server_tokens& token
     return true;
 }
 
-server_prompt* server_prompt_cache::alloc(const server_prompt& prompt, size_t state_size) {
+server_prompt* server_prompt_cache::alloc(const server_prompt& prompt, size_t state_size, bool on_disk) {
     for (auto it = states.begin(); it != states.end();) {
         auto tokens_ctx_shift = prompt.tokens.clone();  // copy cache tokens
         tokens_ctx_shift.discard_n_tokens(prompt.n_kept_prompt, prompt.n_discarded_prompt);
@@ -1160,7 +1312,7 @@ server_prompt* server_prompt_cache::alloc(const server_prompt& prompt, size_t st
         // next, remove any cached prompts that are fully contained in the current prompt
         else if (len == it->tokens.size()) {
             LLAMA_LOG_INFO(" - removing obsolete cached prompt with length %d\n", (int)len);
-            it = states.erase(it);
+            it = erase_state(it);
         }
         else {
             ++it;
@@ -1171,7 +1323,9 @@ server_prompt* server_prompt_cache::alloc(const server_prompt& prompt, size_t st
 
     // check if we can allocate enough memory for the new state
     try {
-        state_data.resize(state_size);
+        if (!on_disk) {
+            state_data.resize(state_size);
+        }
     }
     catch (const std::bad_alloc& e) {
         LLAMA_LOG_INFO("failed to allocate memory for prompt cache state: %s\n", e.what());
@@ -1201,6 +1355,21 @@ server_prompt* server_prompt_cache::alloc(const server_prompt& prompt, size_t st
 
 
 void server_prompt_cache::update() {
+    // IP-555: the RAM part is over its limit - its oldest entries go to disk instead of being dropped
+    if (!disk_dir.empty() && limit_size > 0) {
+        for (auto it = states.begin(); it != states.end() && size() > limit_size; ++it) {
+            const size_t sz = it->size();
+            if (sz > 0 && to_disk(*it)) {
+                LLAMA_LOG_INFO(" - cache RAM limit reached, moved an entry to disk (%d tokens, %.3f MiB)\n", it->n_tokens(), sz / (1024.0 * 1024.0));
+            }
+        }
+    }
+    if (!disk_dir.empty() && disk_limit > 0) {
+        while (states.size() > 1 && disk_size() > disk_limit) {
+            LLAMA_LOG_INFO(" - cache disk limit reached, removing oldest entry (%d tokens)\n", states.front().n_tokens());
+            erase_state(states.begin());
+        }
+    }
     if (limit_size > 0) {
         // always keep at least one state, regardless of the limits
         while (states.size() > 1 && size() > limit_size) {
@@ -1210,16 +1379,24 @@ void server_prompt_cache::update() {
 
             LLAMA_LOG_INFO(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));
 
-            states.pop_front();
+            erase_state(states.begin());
         }
 
         // Trim checkpoints when the remaining state exceeds the limit. Keep the
         // prompt-end checkpoint while another checkpoint can be evicted instead.
+        // IP-555: only checkpoints held in RAM count; spilled ones stay.
+        const auto resident = [](const server_prompt_checkpoint & c) { return !c.data.empty(); };
         for (auto& state : states) {
-            while (size() > limit_size && !state.checkpoints.empty()) {
-                auto it = state.checkpoints.begin();
-                if (it->prompt_end && std::next(it) != state.checkpoints.end()) {
-                    ++it;
+            while (size() > limit_size) {
+                auto it = std::find_if(state.checkpoints.begin(), state.checkpoints.end(), resident);
+                if (it == state.checkpoints.end()) {
+                    break;
+                }
+                if (it->prompt_end) {
+                    const auto it2 = std::find_if(std::next(it), state.checkpoints.end(), resident);
+                    if (it2 != state.checkpoints.end()) {
+                        it = it2;
+                    }
                 }
                 LLAMA_LOG_INFO(" - cache size limit reached, dropping a checkpoint (size = %.3f MiB)\n",
                     it->size() / (1024.0 * 1024.0));
@@ -1239,9 +1416,13 @@ void server_prompt_cache::update() {
 
     LLAMA_LOG_INFO(" - cache state: %zu prompts, %.3f MiB (limits: %.3f MiB, %zu tokens, %zu est)\n",
         states.size(), size() / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0), limit_tokens, limit_tokens_cur);
+    if (!disk_dir.empty()) {
+        LLAMA_LOG_INFO(" - cache on disk: %.3f MiB (limit %.3f MiB)\n", disk_size() / (1024.0 * 1024.0), disk_limit / (1024.0 * 1024.0));
+    }
 
     for (const auto& state : states) {
-        LLAMA_LOG_INFO("   - prompt %p: %7d tokens, %7d discarded, checkpoints: %2zu, %9.3f MiB\n",
-            (const void*)&state, state.n_tokens(), state.n_discarded_prompt, state.checkpoints.size(), state.size() / (1024.0 * 1024.0));
+        LLAMA_LOG_INFO("   - prompt %p: %7d tokens, %7d discarded, checkpoints: %2zu, %9.3f MiB, disk %9.3f MiB\n",
+            (const void*)&state, state.n_tokens(), state.n_discarded_prompt, state.checkpoints.size(), state.size() / (1024.0 * 1024.0),
+            state.disk_bytes / (1024.0 * 1024.0));
     }
 }

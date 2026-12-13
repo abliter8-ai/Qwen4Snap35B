@@ -2463,6 +2463,10 @@ bool common_speculative_prepare_mtp_runtime(
 
     if (!has_external_mtp) {
         gpt_params params_mtp = params_base;
+        if (const char * e = getenv("IP555_MTP_UB"); e && atoi(e) > 0) {
+            // IP-555: the draft context's masks are n_ctx x n_ubatch; its prompt warm-up runs in slices of this size
+            params_mtp.n_ubatch = std::min(params_mtp.n_ubatch, (int32_t) atoi(e));
+        }
         params_mtp.pooling_type = LLAMA_POOLING_TYPE_NONE;
         common_speculative_apply_draft_threads(params, params_mtp);
         params.cparams_dft = common_context_params_to_llama(params_mtp);
@@ -3597,10 +3601,31 @@ int32_t common_speculative_on_target_batch(
         conditioned_hidden_rows = conditioned_hidden_storage.data();
     }
 
-    if (!llama_set_draft_input_hidden_state_copy(mtp_state->ctx_mtp, conditioned_hidden_rows, hidden_rows_storage.size())) {
-        return -1;
+    // IP-555: warm the draft context in slices of its physical batch, as consecutive prompt blocks are
+    const int32_t n_ub = (int32_t) llama_n_ubatch(mtp_state->ctx_mtp);
+    int32_t ret = 0;
+    if (batch.n_tokens <= n_ub || batch.embd != nullptr || batch.pos == nullptr) {
+        if (!llama_set_draft_input_hidden_state_copy(mtp_state->ctx_mtp, conditioned_hidden_rows, hidden_rows_storage.size())) {
+            return -1;
+        }
+        ret = mtp_update_kv_cache(mtp_state->ctx_mtp, batch, true, mtp_state->mtp_heads_active);
+    } else {
+        for (int32_t i0 = 0; i0 < batch.n_tokens && ret == 0; i0 += n_ub) {
+            const int32_t n = std::min(n_ub, batch.n_tokens - i0);
+            llama_batch part = batch;
+            part.n_tokens = n;
+            part.token    = batch.token    ? batch.token    + i0 : nullptr;
+            part.pos      = batch.pos + i0;
+            part.n_seq_id = batch.n_seq_id ? batch.n_seq_id + i0 : nullptr;
+            part.seq_id   = batch.seq_id   ? batch.seq_id   + i0 : nullptr;
+            part.logits   = batch.logits   ? batch.logits   + i0 : nullptr;
+            if (!llama_set_draft_input_hidden_state_copy(mtp_state->ctx_mtp,
+                    conditioned_hidden_rows + (size_t) i0 * features.width, (size_t) n * features.width)) {
+                return -1;
+            }
+            ret = mtp_update_kv_cache(mtp_state->ctx_mtp, part, true, mtp_state->mtp_heads_active);
+        }
     }
-    const int32_t ret = mtp_update_kv_cache(mtp_state->ctx_mtp, batch, true, mtp_state->mtp_heads_active);
     mtp_invalidate_cached_draft(*mtp_state, seq_id);
     return ret;
 }

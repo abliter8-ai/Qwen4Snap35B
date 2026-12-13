@@ -52,6 +52,7 @@ static bool server_speculative_multimodal_supported(const common_params_speculat
 // variance-eviction rule create_checkpoint uses for cap eviction.
 #include <cstdio>
 #include <filesystem>
+#include <atomic>
 
 static std::list<server_prompt_checkpoint>::iterator drop_checkpoint_entry(
         std::list<server_prompt_checkpoint> & ckpts,
@@ -478,6 +479,21 @@ void server_context::init() {
         LLAMA_LOG_INFO("%s", "use `--cache-ram 0` to disable the prompt cache\n");
         // only apply ram size limit. No token limit for now.
         prompt_cache = std::make_unique<server_prompt_cache>(ctx, params_base.cache_ram_mib, 0);
+        if (!params_base.cache_disk_dir.empty()) {
+            // IP-555: paused conversations on disk; a fresh session owns the folder
+            std::error_code ec; // fs_create_directory_with_parents makes only the parents of the last component
+            std::filesystem::create_directories(params_base.cache_disk_dir, ec);
+            int wiped = 0;
+            for (const auto & entry : std::filesystem::directory_iterator(params_base.cache_disk_dir, ec)) {
+                if (entry.path().filename().string().rfind("prompt-", 0) == 0 && std::filesystem::remove(entry.path())) {
+                    wiped++;
+                }
+            }
+            prompt_cache->disk_dir = params_base.cache_disk_dir;
+            prompt_cache->disk_limit = 1024ull * 1024ull * (size_t) std::max(0, params_base.cache_disk_mib);
+            LLAMA_LOG_INFO("prompt cache on disk: %s, limit %d MiB (%d stale files wiped)\n",
+                params_base.cache_disk_dir.c_str(), params_base.cache_disk_mib, wiped);
+        }
     }
     else {
         if (params_base.cache_ram_mib != 0) {
@@ -544,20 +560,42 @@ void server_context::init() {
 }
 
 
-void server_slot::prompt_save(server_prompt_cache& prompt_cache) const {
+bool server_slot::prompt_save(server_prompt_cache& prompt_cache) const {
     assert(server_cached_prompt.data.size() == 0);
 
     const size_t cur_size = llama_state_seq_get_size(ctx, id, 0);
+    // IP-555: a state larger than half the RAM limit goes straight from the K/V cache to disk (streaming writer)
+    const bool on_disk = !prompt_cache.disk_dir.empty() && (prompt_cache.limit_size == 0 || cur_size > prompt_cache.limit_size / 2);
 
-    LLAMA_LOG_INFO(" - saving prompt with length %d, total state size = %.3f MiB\n",
-        (int)server_cached_prompt.tokens.size(), cur_size / (1024.0 * 1024.0));
+    LLAMA_LOG_INFO(" - saving prompt with length %d, total state size = %.3f MiB%s\n",
+        (int)server_cached_prompt.tokens.size(), cur_size / (1024.0 * 1024.0), on_disk ? " (to disk)" : "");
 
-    auto* cur = prompt_cache.alloc(server_cached_prompt, cur_size);
+    auto* cur = prompt_cache.alloc(server_cached_prompt, cur_size, on_disk);
     if (cur == nullptr) {
-        return;
+        return false;
     }
 
-    llama_state_seq_get_data(ctx, cur->data.data(), cur_size, id, 0);
+    if (on_disk) {
+        const std::string path = prompt_cache.next_disk_path(".bin");
+        llama_token no_tokens[1] = { 0 };
+        const size_t n = llama_state_seq_save_file(ctx, path.c_str(), id, no_tokens, 0);
+        if (n == 0) {
+            LLAMA_LOG_INFO(" - writing the prompt state to %s failed\n", path.c_str());
+            remove(path.c_str());
+            for (auto & c : cur->checkpoints) {
+                c.spill_path.clear(); // the slot still owns these files
+            }
+            prompt_cache.states.pop_back();
+            return false;
+        }
+        server_prompt_cache::drop_pages(path);
+        cur->disk_path = path;
+        cur->disk_bytes = n;
+        prompt_cache.to_disk(*cur); // the resident checkpoint copies of the entry
+    } else {
+        llama_state_seq_get_data(ctx, cur->data.data(), cur_size, id, 0);
+    }
+    return true;
 }
 
 void server_slot::prompt_load(server_prompt_cache& prompt_cache, const server_tokens& tokens, float min_reusable_fraction) {
@@ -1185,7 +1223,13 @@ server_slot* server_context::get_available_slot(const server_task& task) {
             // copy cache tokens
             copy_data_to_cached_prompt(tokens, *ret);
 
-            ret->prompt_save(*prompt_cache);
+            if (ret->prompt_save(*prompt_cache)) {
+                // IP-555: the cached entry owns the spill files of these checkpoints now
+                auto & ck = ret->server_cached_prompt.checkpoints;
+                for (auto it = ck.begin(); it != ck.end();) {
+                    it = it->spill_path.empty() ? std::next(it) : ck.erase(it);
+                }
+            }
             LLAMA_LOG_INFO("prompt cache save took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
         }
         // has prompts saved earlier to load
@@ -2290,7 +2334,7 @@ bool server_context::system_prompt_set(const std::string& sys_prompt) {
         }
     }
     if (prompt_cache) {
-        prompt_cache->states.clear();
+        prompt_cache->clear();
     }
 
     system_need_update = true;
@@ -3017,13 +3061,19 @@ static size_t load_checkpoints_from_file(const std::string & filename, std::list
 // the entry keeps positions and an empty data vector afterwards.
 static std::string ckpt_spill_path(int slot_id, const server_prompt_checkpoint & ckpt, const std::string & dir) {
     char buf[512];
-    snprintf(buf, sizeof(buf), "%s/ckpt-s%d-p%d-n%lld.bin", dir.c_str(), slot_id, (int) ckpt.pos_max, (long long) ckpt.n_tokens);
+    static std::atomic<unsigned long long> seq{0}; // IP-555: two conversations can hold a checkpoint at the same position
+    snprintf(buf, sizeof(buf), "%s/ckpt-s%d-p%d-n%lld-u%llu.bin", dir.c_str(), slot_id, (int) ckpt.pos_max, (long long) ckpt.n_tokens, ++seq);
     return std::string(buf);
 }
 
 static bool spill_checkpoint(int slot_id, server_prompt_checkpoint & ckpt, const std::string & dir) {
     if (ckpt.data.empty() || dir.empty()) {
         return !ckpt.data.empty();
+    }
+    if (!ckpt.spill_path.empty()) { // IP-555: reloaded from its spill file, which is still on disk
+        ckpt.data.clear();
+        ckpt.data.shrink_to_fit();
+        return true;
     }
     const std::string path = ckpt_spill_path(slot_id, ckpt, dir);
     std::list<server_prompt_checkpoint> out;

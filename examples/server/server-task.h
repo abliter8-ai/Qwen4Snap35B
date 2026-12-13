@@ -421,6 +421,10 @@ struct server_prompt {
 
     std::list<server_prompt_checkpoint> checkpoints;
 
+    // IP-555: the state blob is in this file (data is empty); "" = in RAM
+    std::string disk_path;
+    size_t disk_bytes = 0;
+
     size_t size() const;
 
     int n_tokens() const {
@@ -473,9 +477,20 @@ struct server_prompt_cache {
 
     size_t n_tokens() const;
 
-    server_prompt* alloc(const server_prompt& prompt, size_t state_size);
+    server_prompt* alloc(const server_prompt& prompt, size_t state_size, bool on_disk = false);
 
     bool load(server_prompt& prompt, const server_tokens& tokens_new, llama_context* ctx, int32_t id_slot, float min_reusable_fraction);
 
     void update();
+
+    // IP-555: paused conversations on disk
+    std::string disk_dir;      // "" = RAM only
+    size_t disk_limit = 0;     // bytes, 0 = no limit
+    uint64_t disk_seq = 0;
+    std::string next_disk_path(const char * suffix);
+    bool to_disk(server_prompt & state);    // RAM blob and resident checkpoints of an entry to files
+    size_t disk_size() const;
+    std::list<server_prompt>::iterator erase_state(std::list<server_prompt>::iterator it); // deletes its files
+    void clear();
+    static void drop_pages(const std::string & path); // written file out of the page cache
 };
